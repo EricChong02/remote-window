@@ -26,7 +26,7 @@ cat > "$PLIST" <<PLIST
   </array>
   <key>KeepAlive</key><true/>
   <key>RunAtLoad</key><true/>
-  <key>ThrottleInterval</key><integer>30</integer>
+  <key>ThrottleInterval</key><integer>5</integer>
   <key>StandardErrorPath</key><string>$LOG/tunnel.log</string>
 </dict></plist>
 PLIST

@@ -38,7 +38,7 @@ button.st-r{cursor:pointer} @media (hover:hover){button.st-r:hover{background:va
   if (!document.getElementById('st-css')) {
     const s = document.createElement('style'); s.id = 'st-css'; s.textContent = CSS; document.head.appendChild(s);
   }
-  const CLAUDE = new Set(['opus', 'sonnet', 'haiku', 'fable']);
+  const CLAUDE = new Set(['sonnet', 'opus', 'fable']);
   const GROUP_HINT = {'模型': '新对话没点名模型时照这里选'};
   let data = null, col = null;
   const byKey = () => Object.fromEntries(data.fields.map(f => [f.key, f]));

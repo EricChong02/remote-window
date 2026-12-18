@@ -107,9 +107,10 @@ function procHTML(list, pid, tid) {
     ? `<div class="pi ${e.k}">${e.k === 'think' ? ICON.bulb : ICON.say}<span class="pt wait">翻译中…</span></div>`
     : e.k === 'think' ? thinkRow(e)
     : e.k === 'say' ? `<div class="pi say">${ICON.say}<div class="pt md">${md(e.text)}</div></div>`
-    : `<div class="pi do${e.sub ? ' sub' : ''}${e.status === 'error' ? ' err' : ''}">${stepIcon(e.status)}<span class="pt">${e.sub ? `<em class="who">${esc(e.sub)}</em>` : ''}<b>${esc(e.text)}</b>${e.detail && e.detail !== e.text ? `<code class="pd ${unclamp.has(ck(e.detail)) ? '' : 'clamp'}" data-c="${ck(e.detail)}">${esc(e.detail)}</code>` : ''}</span></div>`).join('')}${tid ? `<a class="pfull" href="/_x/t/${tid}" target="_blank">完整过程</a>` : ''}${pid === 'live' ? '<button class="pjump" type="button">↓ 回到底部</button>' : ''}</div>`;
+    : `<div class="pi do${e.sub ? ' sub' : ''}${e.status === 'error' ? ' err' : ''}">${stepIcon(e.status)}<span class="pt">${e.sub ? `<em class="who">${esc(e.sub)}</em>` : ''}<b>${esc(e.text)}</b>${e.detail && e.detail !== e.text ? `<code class="pd ${unclamp.has(ck(e.detail)) ? '' : 'clamp'}" data-c="${ck(e.detail)}">${esc(e.detail)}</code>` : ''}</span></div>`).join('')}${pid === 'live' ? '<button class="pjump" type="button">↓ 回到底部</button>' : ''}</div>`;
 }
-let limitsGpt = [], limitsGemini = [], hasGpt = false, hasGemini = false, codexModels = [], geminiModels = [], geminiDefault = 'gemini-4-neon';
+let limitsGpt = [], limitsGemini = [], hasGpt = false, hasGemini = false, codexModels = [], codexEfforts = {}, geminiModels = [], geminiDefault = 'gemini-4-neon';
+let claudeEnabled = true, claudeCheckedAt = 0, claudeCheckFailed = false;
 let limits = [], usageOpen = false, prevStatus = null, noticeTimer = null, noticeUntil = 0;
 
 function dismissNotice() {
@@ -121,10 +122,12 @@ function expireNotice() { if (noticeUntil && Date.now() >= noticeUntil) dismissN
 addEventListener('visibilitychange', expireNotice);
 addEventListener('pageshow', expireNotice);
 
-// 网页里的提醒：某个对话做完、等你回答或出错时，顶上轻轻弹一条（点一下进去）；标签页标题写着几件要你看
+// 网页里的提醒：其他对话等你回答、出错或额度用完时，顶上轻轻弹一条（点一下进去）；做完了已有左上角状态点，不再弹浮层；标签页标题写着几件要你看
 function notice(s) {
+  if (!s || s.status === 'idle') return;
+  const el = $('#notice'), word = {awaiting: (s.detail || '').startsWith('等你确认') ? '等你确认' : '等你定', error: '出错了', paused: '额度用完了'}[s.status];
+  if (!el || !word) return;
   dismissNotice();
-  const el = $('#notice'), word = {awaiting: (s.detail || '').startsWith('等你确认') ? '等你确认' : '等你定', error: '出错了', paused: '额度用完了', idle: s.suggest ? '做完了 · 有建议' : '做完了'}[s.status] || '有新进展';
   el.hidden = false; el.className = 'notice ' + s.status + ' on';
   el.innerHTML = `<span class="dot"></span><span>${esc(s.name)} · ${word}</span>`;
   el.onclick = () => { dismissNotice(); openSession(s.num); };
@@ -136,7 +139,7 @@ function watchStatus() {
   const now = Object.fromEntries(sessions.map(s => [s.num, s.status]));
   if (prevStatus) for (const s of sessions) {
     const was = prevStatus[s.num];
-    if ((was === 'running' || was === 'queued') && !['running', 'queued'].includes(s.status)) notice(s);
+    if ((was === 'running' || was === 'queued') && ['awaiting', 'error', 'paused'].includes(s.status) && s.num !== sel) notice(s);
   }
   prevStatus = now;
   const n = sessions.filter(s => s.status === 'awaiting' || s.status === 'error' || (s.unread && s.num !== sel)).length;
@@ -166,7 +169,22 @@ function setOffline(off) {
   el.querySelector('button').onclick = () => resumeConnection();
   document.body.appendChild(el);
 }
+// 连续选档按点击顺序保存，发消息等本对话的最后一次选择落定。
+const savingClaude = new Map();
+function saveClaudeChoice(num, state) {
+  const choice = {model:state.model, effort:state.effort};
+  const task = Promise.resolve(savingClaude.get(num)).then(() => api('settings/' + num, choice))
+    .then(r => !!r.ok, () => false);
+  savingClaude.set(num, task);
+  task.then(ok => {
+    if (savingClaude.get(num) !== task) return;
+    if (ok) savingClaude.delete(num);
+    else if (sel === num) toast('型号未保存，请重新选择后再发送');
+  });
+}
 async function api(path, body, options = {}) {
+  if (path === 'send' && savingClaude.has(body?.num) && !await savingClaude.get(body.num))
+    return {ok:false, error:'型号未保存，请重新选择后再发送'};
   let r;
   try { r = await fetch('/_x/api/' + path, body ? {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)} : options); }
   catch (e) { setOffline(true); throw e; }
@@ -178,7 +196,9 @@ async function api(path, body, options = {}) {
 }
 
 // 带附件的发送：fetch 看不到上传进度，改用 XHR，边传边报“已传多少”
-function upload(path, body, onProg) {
+async function upload(path, body, onProg) {
+  if (path === 'send' && savingClaude.has(body?.num) && !await savingClaude.get(body.num))
+    return {ok:false, error:'型号未保存，请重新选择后再发送'};
   return new Promise((ok, bad) => {
     const x = new XMLHttpRequest();
     x.open('POST', '/_x/api/' + path);
@@ -220,8 +240,12 @@ const statusText = s => ({running: (s.detail || '').startsWith('正在压缩') ?
 
 const CALLOUT_LABELS = {note: '说明', tip: '提示', important: '重点', warning: '注意', caution: '警告'};
 const CPY_BTN = '<button class="ib cpy" data-tip="复制" aria-label="复制"><svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2.5"/><path d="M15 9V6.5A2.5 2.5 0 0 0 12.5 4h-6A2.5 2.5 0 0 0 4 6.5v6A2.5 2.5 0 0 0 6.5 15H9"/></svg></button>';
+const BQ_EDIT_SVG = '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+const BQ_DONE_SVG = '<svg viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
+const BQ_RESET_SVG = '<svg viewBox="0 0 24 24"><path d="M4 12a8 8 0 1 0 2.35-5.65L4 8.7"/><path d="M4 4v4.7h4.7"/></svg>';
+const BQ_ACTS = `<div class="bq-acts"><button type="button" class="ib bq-reset" data-tip="恢复原文" aria-label="恢复原文" hidden>${BQ_RESET_SVG}</button><button type="button" class="ib bq-edit" data-tip="编辑" aria-label="编辑">${BQ_EDIT_SVG}</button>${CPY_BTN}</div>`;
 
-function md(src) {
+function md(src, images, files, streaming = false) {
   // Codex 回复里的出处标记 :codex-file-citation{path="…"} 显示成“（出处：文件名）”
   src = String(src).replace(/:codex-file-citation\{[^}]*?path="([^"]+)"[^}]*\}/g, (m, p) => `（出处：${p.split('/').pop()}）`);
   const lines = esc(src).split('\n'); const out = [];
@@ -232,8 +256,21 @@ function md(src) {
     const slots = [];
     const stash = h => `\u0000S${slots.push(h) - 1}\u0000`;
     let s = t.replace(/`([^`\n]+)`/g, (m, c) => stash(short(c)));
-    // 行内数学公式：支持 \(...\) 与 $...$（避开 $100 货币、首尾空格与代码块）
+    // 流式回复或旧记录尚未关联附件时，只展示标题。
+    s = s.replace(/!?\[([^\]]*)\]\(&lt;(?:file:\/\/|sandbox:\/|~?\/|[a-z]:[\\/]).*?&gt;\)/gi,
+      (_, label) => stash('<b>' + (label || '附件') + '</b>'));
+    if (files) s = s.replace(/\[([^\]]*)\]\((\/[^\s)]+)\)/g, (m, label, url) => {
+      const f = files.get(url);
+      if (!f) return m;
+      return stash(attachmentLink(f, label));
+    });
+    if (images) s = s.replace(/!\[([^\]]*)\]\((\/[^\s)]+)\)/g, (m, label, url) => {
+      if (!images.delete(url)) return m;
+      return stash(`<a class="md-preview" href="${url}" target="_blank" rel="noopener"><img src="${url}" alt="${label}" loading="lazy"></a>`);
+    });
+    // 行内数学公式：支持 \(...\)、段落内嵌 $$...$$ 与 $...$（避开 $100 货币、首尾空格与代码块）
     s = s.replace(/\\\((.+?)\\\)/g, (m, expr) => expr.trim() ? stash(`<span class="math-inline" data-tex="${expr.trim()}">${expr.trim()}</span>`) : m);
+    s = s.replace(/\$\$([^\n]+?)\$\$/g, (m, expr) => expr.trim() ? stash(`<span class="math-inline" data-tex="${expr.trim()}">${expr.trim()}</span>`) : m);
     s = s.replace(/(^|[^\\$])\$([^\s$](?:[^$\n]*?[^\s$])?)\$(?!\d)/g, (m, pre, expr) => {
       if (/^\d+(?:[.,]\d+)?$/.test(expr) || (expr.includes(' ') && !/[\\^_{}=+\-*/<>()a-zA-Z]/.test(expr))) return m;
       return pre + stash(`<span class="math-inline" data-tex="${expr}">${expr}</span>`);
@@ -247,9 +284,11 @@ function md(src) {
   };
   // 按块排：段落、分级标题、嵌套/任务列表、代码块（含 Mermaid 流程图）、数学块、表格、引用/提示块
   let para = [], list = [], tbl = [], code = null, codeLang = '', quote = [], math = null, mathEnd = null;
-  const pushMath = linesArr => {
+  const pushMath = (linesArr, unclosed = false) => {
     const tex = linesArr.join('\n').trim();
-    if (tex) out.push(`<div class="math-block" data-tex="${tex}">${tex}</div>`);
+    if (!tex) return;
+    if (unclosed && streaming) out.push(`<div class="math-block math-streaming" data-tex="${tex}" data-rendered="streaming">${tex}</div>`);
+    else out.push(`<div class="math-block" data-tex="${tex}">${tex}</div>`);
   };
   const endPara = () => { if (para.length) out.push(`<p>${para.map(inline).join('<br>')}</p>`); para = []; };
   const renderList = (items, start = 0, minIndent = 0) => {
@@ -290,12 +329,12 @@ function md(src) {
       const body = [cm[2], ...quote.slice(1)].filter((x, idx) => idx > 0 || x);
       out.push(`<div class="callout callout-${kind}"><div class="callout-hd">${label}</div>${body.length ? `<div class="callout-bd">${body.map(inline).join('<br>')}</div>` : ''}</div>`);
     } else {
-      out.push(`<blockquote>${CPY_BTN}<div class="bq-bd">${quote.map(inline).join('<br>')}</div></blockquote>`);
+      out.push(`<blockquote>${BQ_ACTS}<div class="bq-bd">${quote.map(inline).join('<br>')}</div></blockquote>`);
     }
     quote = [];
   };
   const endAll = () => { endPara(); endList(); endTbl(); endQuote(); };
-  // 代码块超过 8 行先收起（语言 + 第一行当标题），Mermaid 输出流程图卡片并保留源码切换
+  // 纯文本默认展开，标明语言的长代码先收起（语言 + 第一行当标题），Mermaid 输出流程图卡片并保留源码切换
   const pre = (c, lang) => {
     const body = c.join('\n');
     if (lang === 'mermaid') {
@@ -304,7 +343,8 @@ function md(src) {
     const first = c[0]?.trim().slice(0, 60) || '代码';
     if (c.length > 8) {
       const head = lang ? `<em class="clang">${lang}</em>${first}` : first;
-      return `<details class="code"><summary><span>${head}</span><small>${c.length} 行</small>${CPY_BTN}</summary><pre>${body}</pre></details>`;
+      const open = /^(?:text|txt|plaintext|plain|)$/i.test(lang) ? ' open' : '';
+      return `<details class="code"${open}><summary><span>${head}</span><small>${c.length} 行</small>${CPY_BTN}</summary><pre>${body}</pre></details>`;
     }
     return `<div class="cw">${lang ? `<span class="clang-pill">${lang}</span>` : ''}${CPY_BTN}<pre>${body}</pre></div>`;
   };
@@ -322,8 +362,13 @@ function md(src) {
     if (fence) { endAll(); code = []; codeLang = (fence[1] || '').toLowerCase(); continue; }
     const m1 = l.match(/^\s*\$\$(.+)\$\$\s*$/) || l.match(/^\s*\\\[(.+)\\\]\s*$/);
     if (m1) { endAll(); pushMath([m1[1]]); continue; }
-    if (/^\s*\$\$\s*$/.test(l)) { endAll(); math = []; mathEnd = /\$\$\s*$/; continue; }
-    if (/^\s*\\\[\s*$/.test(l)) { endAll(); math = []; mathEnd = /\\\]\s*$/; continue; }
+    const mOpen = l.match(/^\s*(\$\$|\\\[)(.*)$/);
+    if (mOpen) {
+      endAll();
+      math = mOpen[2].trim() ? [mOpen[2].trim()] : [];
+      mathEnd = mOpen[1] === '$$' ? /\$\$\s*$/ : /\\\]\s*$/;
+      continue;
+    }
     if (/^\s*\|.*\|\s*$/.test(l)) { endPara(); endList(); endQuote(); tbl.push(l.trim()); continue; }
     endTbl();
     if (!l.trim()) { endPara(); endQuote(); continue; }
@@ -344,38 +389,44 @@ function md(src) {
     endList(); endQuote(); para.push(l);
   }
   if (code) out.push(pre(code, codeLang));
-  if (math) pushMath(math);
+  if (math) pushMath(math, true);
   endAll();
   return out.join('');
 }
 
-// 数学公式按需懒加载（KaTeX）：页面无公式时零开销；优先加载样式与脚本，离线则优雅回退为清晰衬线体
+// 数学公式按需懒加载（KaTeX）：优先同源本地缓存（零外网依赖），失败降级 CDN，离线则优雅回退为清晰衬线体
 let katexPromise = null;
 function loadKatex() {
   if (window.katex) return Promise.resolve(window.katex);
   if (katexPromise) return katexPromise;
   const cssId = 'xe-katex-css';
-  const ensureCss = href => {
-    if (document.getElementById(cssId)) return;
-    const lk = document.createElement('link');
-    lk.id = cssId; lk.rel = 'stylesheet'; lk.href = href;
-    document.head.appendChild(lk);
+  const setCss = href => {
+    let lk = document.getElementById(cssId);
+    if (!lk) { lk = document.createElement('link'); lk.id = cssId; lk.rel = 'stylesheet'; document.head.appendChild(lk); }
+    if (lk.getAttribute('href') !== href) lk.href = href;
   };
-  const load = src => new Promise((ok, bad) => {
+  const load = (src, ms = 8000) => new Promise((ok, bad) => {
     const s = document.createElement('script');
+    let settled = false;
+    const done = (fn, v) => { if (settled) return; settled = true; clearTimeout(timer); fn(v); };
+    const timer = setTimeout(() => { s.remove(); done(bad, new Error('timeout')); }, ms);
     s.src = src; s.async = true;
-    s.onload = () => window.katex ? ok(window.katex) : bad(new Error('katex missing'));
-    s.onerror = () => { s.remove(); bad(new Error('load failed')); };
+    s.onload = () => window.katex ? done(ok, window.katex) : done(bad, new Error('katex missing'));
+    s.onerror = () => { s.remove(); done(bad, new Error('load failed')); };
     document.head.appendChild(s);
   });
-  ensureCss('https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css');
-  katexPromise = load('https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js')
+  setCss('/_x/vendor/katex/katex.min.css');
+  katexPromise = load('/_x/vendor/katex/katex.min.js', 6000)
+    .catch(() => {
+      setCss('https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css');
+      return load('https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js', 8000);
+    })
     .catch(err => { katexPromise = null; throw err; });
   return katexPromise;
 }
 async function renderMath(root) {
   const scope = root || document;
-  const nodes = [...scope.querySelectorAll('.math-block:not([data-rendered]), .math-inline:not([data-rendered])')];
+  const nodes = [...scope.querySelectorAll('.math-block:not([data-rendered]), .math-inline:not([data-rendered]), .math-block[data-rendered="fallback"], .math-inline[data-rendered="fallback"]')];
   if (!nodes.length) return;
   nodes.forEach(n => { n.dataset.rendered = 'pending'; });
   let k;

@@ -1,8 +1,18 @@
-const modelLimits = (ls, model) => ls.filter(l => l.name !== '本周 Fable' || model === 'fable' || /^claude-fable-/.test(model || ''));
+const modelLimits = (ls, model) => ls.filter(l => {
+  if (l.reset_at && l.reset_at * 1000 <= Date.now()) return false;
+  const tier = /^本周 (Sonnet|Opus|Fable)$/.exec(l.name)?.[1]?.toLowerCase();
+  return !tier || model === tier || (model || '').startsWith('claude-' + tier + '-');
+});
+function claudeQuotaNote(at, failed) {
+  const checked = at ? new Date(at * 1000).toLocaleString('zh-CN', {month:'numeric', day:'numeric', hour:'2-digit', minute:'2-digit'}) : '';
+  if (failed) return checked ? '刷新失败，上次更新 ' + checked : '未取得额度，下次发送后更新';
+  if (!checked) return '首次发送后更新';
+  return '更新于 ' + checked;
+}
 // 额度的一格：有重置时间就显示；用量过线（默认八成）时变琥珀色
 function quotaResetLabel(l, now = Date.now()) {
   if (l.name === '5 小时') return ((l.reset || '').match(/\b\d{1,2}:\d{2}\b/) || [''])[0];
-  if (!['本周', '本周 Fable'].includes(l.name)) return l.reset || '';
+  if (!['本周', '本周 Sonnet', '本周 Opus', '本周 Fable'].includes(l.name)) return l.reset || '';
   let d = l.reset_at == null ? null : new Date(Number(l.reset_at) * 1000);
   if (!d || !Number.isFinite(d.getTime())) {
     const m = (l.reset || '').match(/^(\d{1,2})月(\d{1,2})日 (\d{1,2}):(\d{2})$/);
@@ -28,20 +38,26 @@ function qline(l, hot = 80) {
   return `<div class="qm ${h ? 'hot' : ''}"><div class="ql"><span>${esc(l.name)}${reset ? `<em>${esc(reset)} 重置</em>` : ''}</span><b>${l.pct == null ? '—' : l.pct + '%'}</b></div>
     <div class="qb"><i style="width:${Math.max(l.pct ? 2 : 0, Math.min(100, l.pct || 0))}%"></i></div>${pace?.warn ? `<div class="qr qp">${esc(pace.text)}</div>` : ''}</div>`;
 }
-const LIMIT_ORDER = ['5 小时', '本周', '本周 Fable'];
+const LIMIT_ORDER = ['5 小时', '本周', '本周 Sonnet', '本周 Opus', '本周 Fable'];
 const orderLimits = ls => [...ls].sort((a, b) => {
   const ia = LIMIT_ORDER.indexOf(a.name), ib = LIMIT_ORDER.indexOf(b.name);
   return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
 });
 function quotaGroups() {
+  const claudeOn = typeof claudeEnabled === 'undefined' || claudeEnabled;
+  const claude = claudeOn ? limits.filter(l => !l.reset_at || l.reset_at * 1000 > Date.now()) : [];
+  if (claudeOn && me.role === 'admin') {
+    for (const name of ['5 小时', '本周']) if (!claude.some(l => l.name === name)) claude.push({name, pct:null});
+  }
   return [
+    ...(claudeOn ? [['Claude', orderLimits(claude)]] : []),
     ...(limitsGpt.length ? [['Codex', orderLimits(limitsGpt)]] : []),
     ...(limitsGemini.length ? [['Gemini', orderLimits(limitsGemini)]] : []),
   ].filter(([, ls]) => ls.length);
 }
 function quotaReset(l, now = Date.now()) {
   const at = l.reset_at == null ? NaN : Number(l.reset_at) * 1000;
-  if (!Number.isFinite(at)) return {relative: l.reset ? '重置时间' : '暂未提供重置时间', absolute: quotaResetLabel(l, now)};
+  if (!Number.isFinite(at)) return {relative: l.pct == null ? '等待下次发送' : l.reset ? '重置时间' : '暂未提供重置时间', absolute: quotaResetLabel(l, now)};
   const mins = Math.ceil((at - now) / 60000);
   let relative = '等待额度刷新';
   if (mins > 0) {
@@ -56,7 +72,8 @@ function quotaReset(l, now = Date.now()) {
 }
 function renderQuotaDetails() {
   const el = $('#quotaDetailBody'); if (!el) return;
-  el.innerHTML = quotaGroups().map(([who, ls]) => `<section class="quota-detail-group"><h3>${who}</h3>${ls.map(l => {
+  const note = '<small> ' + esc(claudeQuotaNote(claudeCheckedAt, claudeCheckFailed)) + '</small>';
+  el.innerHTML = quotaGroups().map(([who, ls]) => `<section class="quota-detail-group"><h3>${esc(who)}${who === 'Claude' ? note : ''}</h3>${ls.map(l => {
     const when = quotaReset(l), pace = quotaPace(l);
     return `<div class="quota-detail-row ${l.pct > 90 ? 'critical' : l.pct >= 80 || pace?.warn ? 'hot' : ''}"><div class="quota-detail-top"><span>${esc(l.name)}</span><b class="${l.pct > 90 ? 'critical' : l.pct >= 80 ? 'hot' : ''}">已用 ${l.pct == null ? '—' : l.pct + '%'}</b></div>
       <div class="qb"><i style="width:${Math.max(0, Math.min(100, l.pct || 0))}%"></i></div>
@@ -139,6 +156,9 @@ function renderUsage(u) {
   const warnAt = u.context_warn || 70;
   const ctxWarn = u.context != null && u.context >= warnAt;
   const ls = orderLimits(u.has_quota === false ? [] : u.mkey === 'gpt' ? limitsGpt : u.mkey === 'gemini' ? limitsGemini : modelLimits(limits, u.mkey));
+  const claudeOn = typeof claudeEnabled === 'undefined' || claudeEnabled;
+  const note = claudeOn && ['sonnet','opus','fable'].includes(u.mkey) && me.role === 'admin'
+    ? '<div class="uh">' + esc(claudeQuotaNote(claudeCheckedAt, claudeCheckFailed)) + '</div>' : '';
   const hotL = ls.filter(l => l.pct >= 90).sort((a, b) => b.pct - a.pct)[0];
   const prefix = u.mkey === 'gpt' ? 'Codex ' : u.mkey === 'gemini' ? 'Gemini ' : '';
   const label = hotL ? `${prefix}${esc(hotL.name)} ${hotL.pct}%` : u.context != null ? `<span class="um">上下文 </span>${u.context}%` : '用量';
@@ -153,7 +173,7 @@ function renderUsage(u) {
   const autoHint = u.auto_compact_tokens > 0 ? `<div class="uh">满 ${wan(u.auto_compact_tokens)} token 自动压缩</div>` : '';
   el.innerHTML = `<button class="usage-num ${hotL || ctxWarn ? 'warn' : ''}" id="usagePill" title="上下文和额度">${label}</button>`
     + (usageOpen ? `<div class="usage">${ctx}${autoHint}<div class="ua">${relayBtn}${compactBtn}</div>${alts}
-      ${u.has_quota === false ? '<div class="uh">按量计费，不占订阅额度</div>' : ls.length ? `<div class="usep"></div>${ls.map(l => qline(l)).join('')}` : ''}</div>` : '');
+      ${u.has_quota === false ? '<div class="uh">按量计费，不占订阅额度</div>' : ls.length ? `<div class="usep"></div>${ls.map(l => qline(l)).join('')}` : ''}${note}</div>` : '');
   $('#usagePill').onclick = e => { e.stopPropagation(); usageOpen = !usageOpen; renderUsage(u); };
   if ($('#relayBtn')) $('#relayBtn').onclick = e => { e.stopPropagation(); usageOpen = false; startRelay(sel); };
   bindRelayAlts(el, sel);

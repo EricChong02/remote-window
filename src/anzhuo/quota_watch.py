@@ -22,16 +22,19 @@ class QuotaWatch:
     def __init__(self, bridge: Bridge):
         self.b = bridge
         self.levels: dict[str, str] = {}   # 各家额度现在在哪一档
+        bridge.runner.on_claude_quota = self.claude_updated
         bridge.events.on("quota", self._said, order=90)
 
     async def set_level(self, engine: str, level: str, num: int | None = None) -> None:
         """记下某家额度到了哪一档；变了才发事件。"""
-        prev = self.levels.get(engine, "充足")
+        eng = engines.by_key(engine) or engines.get(engine)
+        key = eng.key
+        prev = self.levels.get(key, "充足")
         if level == prev:
             return
-        self.levels[engine] = level
-        await self.b.events.emit("quota", engine=engine, level=level, prev=prev,
-                                 limits=dict(engines.get(engine).limits(self.b.runner)), num=num)
+        self.levels[key] = level
+        await self.b.events.emit("quota", engine=key, level=level, prev=prev,
+                                 limits=dict(eng.limits(self.b.runner)), num=num)
 
     def _record_snap(self, engine: str, limits: dict) -> None:
         """记下 GPT / Gemini 周额度读数，供双引擎周报统计。"""
@@ -62,6 +65,14 @@ class QuotaWatch:
         except OSError:
             pass
 
+    async def claude_updated(self) -> None:
+        b = self.b
+        await self.check()
+        if week := b.runner.limits.get("seven_day"):
+            b.spend.snap(round(week[0] * 100, 1))
+            await asyncio.to_thread(b.spend.scan)
+            await asyncio.to_thread(b.spend.save)
+
     async def check(self) -> None:
         """刚读过额度：各家按用了多少分档。撞线的要等撞线的对话都到点恢复了，才按用量重新分档。"""
         now = time.time()
@@ -72,25 +83,36 @@ class QuotaWatch:
             if eng.key in ("gpt", "gemini"):
                 self._record_snap(eng.key, lim)
             if self.levels.get(eng.key) == "撞线" and any(
-                    s.limit_until > now and engines.get(s.engine) is eng for s in self.b.registry.visible()):
+                    s.limit_until > now and not getattr(s, "limit_model", "") and engines.get(s.engine) is eng for s in self.b.registry.visible()):
                 continue
             await self.set_level(eng.key, quota.level(lim))
 
     def _said(self, engine: str, level: str, prev: str, limits: dict, num: int | None = None) -> None:
-        e = engines.get(engine)
+        e = engines.by_key(engine) or engines.get(engine)
         log.info("%s 额度：%s → %s（%s）", e.label, prev, level, quota.describe(limits) or "没读数")
 
-    async def hit_limit(self, s, until: float) -> None:
+    async def hit_limit(self, s, until: float, model: str = "") -> None:
         """这个对话撞上了额度：记下几点恢复，到点自动接着做，这家记成撞线。"""
         s.limit_until = until
-        asyncio.create_task(self.auto_resume(s.num, until))
-        await self.set_level(s.engine, "撞线", num=s.num)
+        if s.engine == "claude":
+            s.auto_resume = False
+            s.limit_model = model
+            if model:
+                # 单一型号的限制不影响其他档；用户可能已在回答期间切换型号。
+                if model not in (s.model or ""):
+                    s.limit_until = 0
+                return
+        else:
+            asyncio.create_task(self.auto_resume(s.num, until))
+        await self.set_level(engines.get(s.engine).key, "撞线", num=s.num)
 
     async def auto_resume(self, num: int, until: float) -> None:
         """额度恢复后一分钟，替你说一句“继续”（你点了“别自动接”、或已经自己接着说了就不说）。"""
         b = self.b
         await asyncio.sleep(max(0.0, until + 60 - time.time()))
         s = b.registry.get(num)
+        if s and s.engine == "claude":
+            return
         if s:
             try:
                 await engines.get(s.engine).refresh_quota(b.runner, force=True)
@@ -107,11 +129,11 @@ class QuotaWatch:
     def resume_waiting(self) -> None:
         """重启前撞了额度在等恢复的，接着等。"""
         for s in self.b.registry.sessions.values():
-            if s.limit_until and s.auto_resume:
+            if s.engine != "claude" and s.limit_until and s.auto_resume:
                 asyncio.create_task(self.auto_resume(s.num, s.limit_until))
 
     async def loop(self) -> None:
-        """每 10 分钟读一次各可用引擎的额度（Codex / Gemini 等）；Claude 已卸载不再查询。"""
+        """每 10 分钟读一次各可用引擎的额度（Codex / Gemini 等）；Claude 只在真人发送后更新。"""
         b = self.b
         while True:
             others = {engines.get(s.engine) for s in b.registry.visible()}

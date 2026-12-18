@@ -1,4 +1,4 @@
-"""后台维护：每 10 分钟读本机 Claude Code 的消耗；每天清旧副本、归档旧记录；每月 1 号派一次清理体检。
+"""后台维护：每天清旧副本；每月 1 号派一次清理体检。
 清理规则本身在 cleanup.py，消耗换算在 localspend.py；这里只管什么时候跑。"""
 from __future__ import annotations
 
@@ -120,13 +120,11 @@ async def attachment_loop(b: Bridge) -> None:
 
 
 async def cleanup_loop(b: Bridge) -> None:
-    """每天清一次旧副本、归档 90 天前的旧对话记录（见 cleanup.py）；登记着的对话不动。"""
+    """只清理远窗临时目录，不自动归档 Claude 原始记录。"""
     from . import cleanup
     while True:
         await asyncio.sleep(600)
         try:
-            keep = {s.claude_id for s in b.registry.sessions.values() if s.claude_id}
-            await asyncio.to_thread(cleanup.run, b.data_dir, keep)
             using = {s.cwd for s in b.registry.sessions.values() if s.pinned or (not s.hidden and time.time() - s.updated < 60 * 86400)}
             await asyncio.to_thread(cleanup.tidy_scratch, folders._expand(b.cfg.scratch_root), using)
             await monthly_checkup(b)

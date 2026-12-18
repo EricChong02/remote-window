@@ -191,7 +191,6 @@ class DingChat:
 
     async def _quota(self) -> None:
         b = self.b
-        await b.runner.refresh_usage(force=True)
         if not b.runner.limits:
             return await b.say("额度", "这次没查到额度，稍后再试。")
         lines = []
@@ -278,7 +277,7 @@ class DingChat:
         x = infos[pick - 1]
         num = b.registry.reserve_num()
         name = report.brief(x.custom_title or x.summary or x.first_prompt or "接着聊", 16)
-        s = b.registry.add(Session(num=num, name=name, cwd=str(d), claude_id=x.session_id, from_desktop=True))
+        s = b.registry.add(Session(num=num, name=name, cwd=str(d), engine="claude", claude_id=x.session_id, from_desktop=True))
         await b.say("接上了", f"{s.label} 接上了，之后直接说的话交给它。")
 
     async def _desktop(self, pick: int | None, infos: list | None = None, replace: int | None = None) -> None:
@@ -307,7 +306,7 @@ class DingChat:
             b.registry.save()
         else:
             s = b.registry.add(Session(num=b.registry.reserve_num(), name=report.brief(title, 16),
-                                       cwd=x.cwd, claude_id=x.session_id, from_desktop=True))
+                                       cwd=x.cwd, engine="claude", claude_id=x.session_id, from_desktop=True))
         when = datetime.fromtimestamp(x.last_modified / 1000 if x.last_modified > 1e12 else x.last_modified)
         lines = [f"{s.label} 接上了，之后直接说的话交给它。",
                  f"文件夹：{folders.display(Path(x.cwd))}　桌面端最后说话：{when:%m-%d %H:%M}",

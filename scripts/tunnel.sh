@@ -10,7 +10,7 @@ HOST=${1:-$(sed -n 's/^watch_host *= *"\([^"]*\)".*/\1/p' "$CONFIG" 2>/dev/null)
 PORT=${2:-18765}
 LOCAL=${3:-8765}
 if [[ -z $HOST ]]; then echo "没有 ssh 别名：给参数，或在配置里写 watch_host" >&2; exit 1; fi
-stale=$(/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=15 $HOST \
+stale=$(/usr/bin/ssh -o BatchMode=yes -o ConnectTimeout=8 $HOST \
   "pids=\$(ss -tlnpH 'sport = :$PORT' | grep -o '\"sshd\",pid=[0-9]*' | grep -o '[0-9]*\$'); [ -n \"\$pids\" ] && kill \$pids && echo \$pids" 2>/dev/null)
 if [[ -n $stale ]]; then
   echo "$(date '+%F %T') 清掉服务器上占着 $PORT 的旧隧道：$stale" >&2
@@ -18,8 +18,10 @@ if [[ -n $stale ]]; then
 fi
 exec /usr/bin/ssh -N \
   -o BatchMode=yes \
+  -o ConnectTimeout=10 \
   -o ExitOnForwardFailure=yes \
-  -o ServerAliveInterval=30 \
-  -o ServerAliveCountMax=3 \
+  -o TCPKeepAlive=yes \
+  -o ServerAliveInterval=10 \
+  -o ServerAliveCountMax=2 \
   -R 127.0.0.1:$PORT:127.0.0.1:$LOCAL \
   $HOST

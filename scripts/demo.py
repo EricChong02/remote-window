@@ -116,7 +116,7 @@ def build() -> Bridge:
             (3, "核对 README 安装步骤", "demo-3", str(TMP / "my-app"), NOW - 7200, NOW - 7000),
             (4, "整理发票报销", "demo-4", str(TMP / "notes"), NOW - 90000, NOW - 80000)]
     for n, name, cid, cwd, upd, seen in rows:
-        reg.add(Session(num=n, name=name, cwd=cwd, claude_id=cid, model="claude-opus-5-5", updated=upd, seen=seen, worked=True,
+        reg.add(Session(num=n, name=name, cwd=cwd, engine="claude", claude_id=cid, model="claude-opus-5-5", updated=upd, seen=seen, worked=True,
                         context_pct=[34, 51, 18, 12][n - 1], context_tokens=[262000, 98000, 36000, 24000][n - 1]))
     reg.get(2).awaiting, reg.get(2).awaiting_kind = "周报用哪种格式统一？", "decide"
     reg.current = 1
@@ -131,7 +131,7 @@ def build() -> Bridge:
         b.web.save_turn(f"#{n} demo", t, reg.get(n).cwd, "做完了")
     reg.save()
     # 一个正在做的对话：有步骤清单和进度
-    live = Session(num=5, name="生成接口文档", cwd=str(TMP / "my-app"), claude_id="demo-5", model="claude-sonnet-5-5", updated=NOW - 20,
+    live = Session(num=5, name="生成接口文档", cwd=str(TMP / "my-app"), engine="claude", claude_id="demo-5", model="claude-sonnet-5-5", updated=NOW - 20,
                    seen=NOW, worked=True, context_pct=27)
     reg.add(live)
     reg.next_num = max(reg.sessions) + 1   # 上面是手工编号，新开的对话从后面接着排

@@ -21,7 +21,7 @@ DEFAULT = {"design": {"use": "gemini", "backup": "gpt"}, "work": {"use": "gemini
            "dev": {"use": "gemini", "backup": "gpt"}, "simple": {"use": "gemini", "backup": "gpt"}}
 LEGACY = {"design": "design_model", "dev": "dev_model", "simple": "simple_model"}   # 老写法的键
 FALLBACK = "gpt"
-WEIGHT = {"haiku": 0, "sonnet": 1, "opus": 2, "fable": 3}   # Claude 各型号多耗额度（额度紧时同家换更省的）
+WEIGHT = {"sonnet": 1, "opus": 2, "fable": 3}   # Claude 各型号多耗额度（额度紧时同家换更省的）
 
 
 def row(use: str = "", model: str = "", effort: str = "", backup: str = "") -> dict:
@@ -40,13 +40,13 @@ def normalize(raw: dict | None, legacy: dict | None = None) -> dict[str, dict]:
             old = LEGACY.get(kind)
             r = {"use": legacy[old]} if old and legacy.get(old) else DEFAULT[kind]
         out[kind] = row(**{k: str(r.get(k) or "").strip() for k in FIELDS})
-        if out[kind]["use"] in MODELS or out[kind]["use"] == "claude":
+        if out[kind]["use"] in MODELS or out[kind]["use"] in ("claude", "haiku"):
             out[kind].update(use=DEFAULT[kind]["use"], model="")
         if out[kind]["use"] == "deepseek" or "luna" in out[kind]["use"].lower():
             out[kind].update(use="gpt", model="")
         if "luna" in out[kind]["model"].lower() or out[kind]["model"].lower().startswith("claude-"):
             out[kind]["model"] = ""
-        if out[kind]["backup"] in MODELS or out[kind]["backup"] in ("claude", "deepseek") or "luna" in out[kind]["backup"].lower():
+        if out[kind]["backup"] in MODELS or out[kind]["backup"] in ("claude", "haiku", "deepseek") or "luna" in out[kind]["backup"].lower():
             out[kind]["backup"] = ""
         if out[kind]["backup"] == out[kind]["use"]:
             out[kind]["backup"] = ""
@@ -55,7 +55,7 @@ def normalize(raw: dict | None, legacy: dict | None = None) -> dict[str, dict]:
 
 
 def picks() -> list[tuple[str, str]]:
-    """首选、备选能填的值：各可用引擎的键（Claude 已下线，不再列出）。"""
+    """首选、备选能填的值：仅供自动分工的引擎，Claude 由用户手动选择。"""
     return [
         (e.key, e.full if e.available() else f"{e.full}（这台电脑用不了）")
         for e in engines.known() if e is not engines.LUNA and e.pick_model != "menu"
@@ -117,7 +117,9 @@ def usable(pick: str, paths: list, fenced: bool = False, cfg=None) -> str:
     if not pick:
         return "没填"
     if pick in MODELS or pick == "claude":
-        return "本机已卸载 Claude"
+        if cfg is not None and not getattr(cfg, "claude_enabled", True):
+            return "Claude 已下线"
+        return "受限账号暂不可用" if fenced else ""
     e = engines.by_key(pick)
     if not e:
         return "不认得"
@@ -153,8 +155,8 @@ def _roomier(use: str, backup: str, levels: dict) -> bool:
 
 
 def choose(cfg, kind: str | None, paths: list[Path | str] = (), fenced: bool = False, engine: str | None = None,
-           levels: dict | None = None, limits_gpt: dict | None = None) -> Choice:
-    """按分工表给这一档挑：首选能用就首选，不行换备选，再不行 Claude Sonnet。
+           levels: dict | None = None, limits_gpt: dict | None = None, limits_gemini: dict | None = None) -> Choice:
+    """按分工表给这一档挑：首选能用就首选，不行换备选，再不行退回另一家可用引擎。
     engine = 用户明确点名了哪家：只在这家里挑，不看额度。
     levels = 各家额度现在在哪一档（Bridge.quota_levels）：首选这家告急 / 撞线时，备选更宽裕就换备选（偏紧不换，质量优先）。"""
     table = getattr(cfg, "split", None) or normalize(None)
@@ -162,50 +164,82 @@ def choose(cfg, kind: str | None, paths: list[Path | str] = (), fenced: bool = F
     levels = levels or {}
     # 明确点名的引擎优先，不因额度改成别家。
     if engine == engines.CLAUDE.key:
-        return Choice(FALLBACK, "", r["effort"], note="Claude 已卸载，自动改用 GPT")
+        return Choice("sonnet", effort=r["effort"])
     if engine:
         if engine in ("deepseek", engines.LUNA.key):
             engine = "gpt"
         return Choice(engine, r["model"] if r["use"] == engine else "", r["effort"])
 
-    used = max((w["used"] for w in quota.forecast(limits_gpt or {}).values()), default=0)
+    used_gpt = max((w["used"] for w in quota.forecast(limits_gpt or {}).values()), default=0)
+    used_gemini = max((w["used"] for w in quota.forecast(limits_gemini or {}).values()), default=0)
+
+    def _is_exhausted(fam: str) -> bool:
+        if fam == "gpt" and limits_gpt:
+            return used_gpt >= 1
+        if fam == "gemini" and limits_gemini:
+            return used_gemini >= 1
+        return levels.get(fam, "充足") == "撞线"
+
+    def _fallback_pick(exclude: str = "") -> str:
+        for cand in (FALLBACK, "gemini"):
+            if cand != exclude and not usable(cand, list(paths), fenced, cfg) and not _is_exhausted(family(cand)):
+                return cand
+        return FALLBACK
 
     if (family(r["use"]) == engines.CLAUDE.key and levels.get("claude") == "撞线"
-            and levels.get("gpt") != "撞线" and not usable("gpt", list(paths), fenced, cfg)):
+            and not _is_exhausted("gpt") and not usable("gpt", list(paths), fenced, cfg)):
         return Choice("gpt", note="Claude 额度用完，自动转给 GPT")
     why = usable(r["use"], list(paths), fenced, cfg)
     backup_ok = bool(r["backup"]) and not usable(r["backup"], list(paths), fenced, cfg)
     if not why:
         primary = Choice(r["use"], "" if r["use"] in MODELS else r["model"], r["effort"])
-        lv = levels.get(family(r["use"]), "充足")
+        fam = family(r["use"])
+        lv = levels.get(fam, "充足")
         if lv in quota.SWITCH and backup_ok and _roomier(r["use"], r["backup"], levels):
             return Choice(r["backup"], "", r["effort"], note=f"{_label(r['use'])} 额度{lv}，换备选")
-        exhausted = used >= 1 if family(r["use"]) == "gpt" and limits_gpt else lv == "撞线"
-        same_quota = family(r["backup"]) == family(r["use"])
-        if exhausted and (not backup_ok or same_quota) and family(r["use"]) != family(FALLBACK) and levels.get(family(FALLBACK)) != "撞线":
-            return Choice(FALLBACK, "", r["effort"], note=f"{_label(r['use'])} 额度撞线")
+        exhausted = _is_exhausted(fam)
+        same_quota = family(r["backup"]) == fam
+        if exhausted:
+            if backup_ok and not same_quota and not _is_exhausted(family(r["backup"])):
+                return Choice(r["backup"], "", r["effort"], note=f"{_label(r['use'])} 额度撞线，换备选")
+            fb = _fallback_pick(exclude=fam)
+            if family(fb) != fam and not _is_exhausted(family(fb)) and not usable(fb, list(paths), fenced, cfg):
+                return Choice(fb, "", r["effort"], note=f"{_label(r['use'])} 额度撞线")
         return primary
     if backup_ok:
         return Choice(r["backup"], "", r["effort"], note=f"首选 {_label(r['use'])} 用不了（{why}），换备选")
-    return Choice(FALLBACK, "", r["effort"], note=f"首选 {_label(r['use'])} 用不了（{why}）")
+    fb = _fallback_pick(exclude=family(r["use"]))
+    return Choice(fb, "", r["effort"], note=f"首选 {_label(r['use'])} 用不了（{why}）")
 
 
 async def auto_choose(bridge, kind: str | None, paths=(), fenced: bool = False, engine: str | None = None) -> Choice:
-    """自动分流前刷新 GPT 额度（沿用两分钟缓存）；明确指定引擎不查询、不降级。"""
+    """自动分流前按需刷新 GPT / Gemini 额度（沿用两分钟缓存）；明确指定引擎不查询、不降级。"""
     def pick():
         return choose(bridge.cfg, kind, paths, fenced=fenced, engine=engine, levels=bridge.quota_levels,
-                      limits_gpt=getattr(bridge.runner, "limits_gpt", {}))
+                      limits_gpt=getattr(bridge.runner, "limits_gpt", {}),
+                      limits_gemini=getattr(bridge.runner, "limits_gemini", {}))
 
     c = pick()
     r = bridge.cfg.split.get(kind or "simple", bridge.cfg.split["simple"])
     may_use_gpt = (family(c.pick) == "gpt" or any(family(x) == "gpt" for x in (r["use"], r["backup"]))
                    or (family(r["use"]) == "claude" and bridge.quota_levels.get("claude") == "撞线"))
-    if not engine and not fenced and may_use_gpt and engines.CODEX.available():
+    may_use_gemini = (family(c.pick) == "gemini" or any(family(x) == "gemini" for x in (r["use"], r["backup"])))
+    refreshed = False
+    if not engine and not fenced and may_use_gpt and engines.CODEX.available() and hasattr(bridge.runner, "refresh_gpt_usage"):
         try:
             await bridge.runner.refresh_gpt_usage()
+            refreshed = True
         except Exception:  # 读不到时沿用已有读数，不编造额度。
             import logging
             logging.getLogger(__name__).warning("自动分流前读取 GPT 额度失败", exc_info=True)
+    if not engine and not fenced and may_use_gemini and engines.get("gemini").available() and hasattr(bridge.runner, "refresh_gemini_usage"):
+        try:
+            await bridge.runner.refresh_gemini_usage()
+            refreshed = True
+        except Exception:
+            import logging
+            logging.getLogger(__name__).warning("自动分流前读取 Gemini 额度失败", exc_info=True)
+    if refreshed:
         c = pick()
     return c
 

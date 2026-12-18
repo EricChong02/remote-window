@@ -222,3 +222,21 @@ def test_dual_engine_value_report_markdown_and_summary():
     assert "周额度 42.0%" in md and "周额度 35.0%" in md
     line = value_report.summary_line(rep)
     assert "GPT 1 轮" in line and "Gemini 2 轮" in line
+
+
+def test_desktop_only_for_admin_interactive_codex(monkeypatch):
+    from anzhuo.engines.codex import _allow_desktop, LUNA_MODEL
+    s = SimpleNamespace(owner="admin", root="", engine="codex", model="gpt-6.3-astra")
+    job = SimpleNamespace(via="web", schedule_id="", delegation_result=None)
+    assert _allow_desktop(s, job)
+    for obj, key, value in [(s, "owner", "user"), (s, "root", "/limited"),
+                            (s, "model", LUNA_MODEL), (job, "via", "auto"),
+                            (job, "schedule_id", "1"), (job, "delegation_result", {})]:
+        with monkeypatch.context() as m:
+            m.setattr(obj, key, value)
+            assert not _allow_desktop(s, job)
+    monkeypatch.setattr(codex.os, "access", lambda *args: True)
+    assert not codex._desktop_args(False)
+    assert "mcp_servers.computer-use.enabled=true" in codex._desktop_args(True)
+    monkeypatch.setattr(codex.os, "access", lambda *args: False)
+    assert not codex._desktop_args(True)

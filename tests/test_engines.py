@@ -20,11 +20,11 @@ def test_capability_table(monkeypatch):
     assert (CLAUDE.label, CODEX.label, kimi.label) == ("Claude", "GPT", "Kimi")
     assert CODEX.full == "GPT（Codex）" and CODEX.brand == "GPT · Codex" and kimi.full == kimi.brand == "Kimi"
     caps = lambda e: (e.can_steer, e.can_rewind, e.can_fork, e.has_quota, e.has_tools, e.stop_hook, e.fenced_ok)  # noqa: E731
-    assert caps(CLAUDE) == (False,) * 7 and not CLAUDE.available()       # Claude 已停用占位
+    assert caps(CLAUDE) == (True, True, True, True, False, False, True) and CLAUDE.available()
     assert caps(CODEX) == (True, True, True, True, True, True, False)
     assert caps(kimi) == (False,) * 7                                   # 不能插话、回退、分叉，查不到额度，带不上工具
-    assert (CLAUDE.history, CODEX.history, kimi.history) == ("records", "records", "records")
-    assert not CLAUDE.cache_hint and not CLAUDE.cum_usage and not CODEX.cache_hint and not CODEX.cum_usage
+    assert (CLAUDE.history, CODEX.history, kimi.history) == ("transcript", "records", "records")
+    assert CLAUDE.cache_hint and CLAUDE.cum_usage and not CODEX.cache_hint and not CODEX.cum_usage
 
 
 def test_pick_keys_to_engines(monkeypatch):
@@ -35,8 +35,8 @@ def test_pick_keys_to_engines(monkeypatch):
     # 已有对话不能换家（定时任务）
     assert not engines.switches("opus", "claude") and engines.switches("gpt", "claude")
     assert not engines.switches("gpt", "codex") and engines.switches("opus", "kimi") and not engines.switches("kimi", "kimi")
-    # 中途换型号：Claude 已下线，现有引擎均不支持按菜单中途换型号
-    assert not engines.can_switch_model("claude", "claude-sonnet-5-5")
+    # 中途换型号：Claude 允许同家换型号
+    assert engines.can_switch_model("claude", "claude-sonnet-5-5")
     assert not engines.can_switch_model("claude", "gpt") and not engines.can_switch_model("claude", "kimi")
     assert not engines.can_switch_model("codex", "claude-sonnet-5-5") and not engines.can_switch_model("kimi", "claude-sonnet-5-5")
     assert not engines.can_switch_model("codex", None)
@@ -93,7 +93,7 @@ def test_unfinished_follows_role_and_capability(monkeypatch):
     assert CODEX.unfinished(r, s, t, False) == ""   # 普通对话：没有角色
     r.role = lambda s_: {"on_stop": lambda turn, again: "" if again else "先汇报"}
     assert CODEX.unfinished(r, s, t, False) == "先汇报" and CODEX.unfinished(r, s, t, True) == ""
-    assert CLAUDE.unfinished(r, s, t, False) == ""   # Claude 已停用：不拦
+    assert CLAUDE.unfinished(r, s, t, False) == ""
     assert engines.get("kimi").unfinished(r, s, t, False) == ""   # ACP 带不上汇报工具：不拦
 
 
@@ -157,11 +157,15 @@ def test_cancel_while_waiting_for_slot_clears_busy(tmp_path):
 
 
 def test_steer_dispatch_by_capability(monkeypatch):
-    """插话：Codex 连接开着才插，已停用的 Claude 和普通 ACP 一律排队。"""
+    """插话：Codex 连接开着才插，Claude 收到插话，普通 ACP 排队。"""
     monkeypatch.setitem(acp.ENGINES, "kimi", {"name": "Kimi", "cmd": ["kimi", "acp"]})
     sent = []
 
     class Live:
+        async def query(self, prompt):
+            async for m in prompt:
+                sent.append(("claude", m["message"]["content"][-1]["text"]))
+
         async def steer(self, text, images):
             sent.append(("codex", text))
 
@@ -170,14 +174,14 @@ def test_steer_dispatch_by_capability(monkeypatch):
         for num, engine in ((1, "claude"), (2, "codex"), (3, "kimi")):
             r.turns[num], r.live[num] = Turn(started=time.time(), request="干活"), Live()
             r.workers[num] = asyncio.get_running_loop().create_future()   # 假装有人在干活
-        assert r.submit(Session(num=1, name="a", cwd="/tmp", engine="claude"), Job(text="排队1")) == 1
+        assert r.submit(Session(num=1, name="a", cwd="/tmp", engine="claude"), Job(text="插话", ko="잠깐만요", via="web")) == -1
         assert r.submit(Session(num=2, name="b", cwd="/tmp", engine="codex"), Job(text="也插")) == -1
         assert r.submit(Session(num=3, name="c", cwd="/tmp", engine="kimi"), Job(text="排队")) == 1
         await asyncio.sleep(0.05)
         r.live.pop(2)
         assert r.submit(Session(num=2, name="b", cwd="/tmp", engine="codex"), Job(text="没连上")) == 1
-        assert sent == [("codex", "也插")]
-        assert r.turns[2].injected == 1 and [j.text for j in r.queued(1)] == ["排队1"] and [j.text for j in r.queued(3)] == ["排队"]
+        assert sent == [("claude", "잠깐만요"), ("codex", "也插")]
+        assert r.turns[2].injected == 1 and not r.queued(1) and [j.text for j in r.queued(3)] == ["排队"]
 
     asyncio.run(go())
 
@@ -198,7 +202,7 @@ def test_other_engines_keep_their_model(tmp_path, monkeypatch):
         k = b.registry.add(Session(num=7, name="查资料", cwd=str(tmp_path), engine="kimi", model="k3"))
         await b.ding.on_raw(msg("模型 7 opus"))
         assert k.model == "k3" and "中途换不了" in dt.sent[-1][1]
-        with pytest.raises(ValueError, match="不能切换"):
+        with pytest.raises(ValueError, match="手动"):
             b.jobs.create({"target": 7, "model": "opus", "prompt": "每天查一下", "kind": "daily", "time": "08:00"})
         c = b.registry.add(Session(num=8, name="写代码", cwd=str(tmp_path), engine="codex", model="gpt-6.2-sol"))
         await b.ding.on_raw(msg("模型 8 sonnet"))
@@ -301,3 +305,99 @@ def test_codex_turbo_mode_uses_unrestricted_sandbox_except_delegated_or_protecte
         assert del_params["approvalPolicy"] == "on-request"
     finally:
         CodexConn.request = orig
+
+
+def test_codex_bin_prefers_newer_version(tmp_path, monkeypatch):
+    """同时存在桌面版自带和本机安装的 codex 时，优先选用版本号更高的那个。"""
+    import shutil
+    from anzhuo import codex
+
+    old_exe = tmp_path / "app-codex"
+    new_exe = tmp_path / "cli-codex"
+    old_exe.write_text("#!/bin/sh\necho 'codex-cli 0.177.0-alpha.2.1'\n")
+    new_exe.write_text("#!/bin/sh\necho 'codex-cli 0.177.3'\n")
+    old_exe.chmod(0o755)
+    new_exe.chmod(0o755)
+
+    monkeypatch.setattr(codex.Path, "home", lambda: tmp_path)  # 隔离真实 ~/.local/bin/codex
+    monkeypatch.setattr(codex, "CODEX", old_exe)
+    monkeypatch.setattr(codex, "_VER_CACHE", {})
+    monkeypatch.setattr(shutil, "which", lambda name: str(new_exe) if name == "codex" else None)
+    assert codex.codex_bin() == new_exe
+
+
+def test_codex_resume_and_fork_exclude_turns():
+    """恢复和分叉 Codex 对话时不拉回完整历史 turns，避免大对话含生图时超长响应阻塞或超限。"""
+    from anzhuo.codex import CodexConn
+
+    sent = []
+
+    async def fake_request(self, method, params, timeout=None):
+        sent.append((method, params))
+        if method == "thread/resume":
+            return {"thread": {"id": params["threadId"]}, "model": "gpt-6.3-astra"}
+        if method == "thread/fork":
+            return {"thread": {"id": "forked-1", "attachedToThreadId": params["threadId"]}, "model": "gpt-6.3-astra"}
+        return {}
+
+    orig = CodexConn.request
+    CodexConn.request = fake_request
+    try:
+        c = CodexConn("/work", lambda *a: None)
+        assert asyncio.run(c.open_thread("th-big", "rules")) == "th-big"
+        resume_params = next(p for m, p in sent if m == "thread/resume")
+        assert resume_params["excludeTurns"] is True
+
+        sent.clear()
+        assert asyncio.run(c.fork_thread("th-big", "turn-9")) == "forked-1"
+        fork_params = next(p for m, p in sent if m == "thread/fork")
+        assert fork_params["excludeTurns"] is True
+    finally:
+        CodexConn.request = orig
+
+
+def test_codex_reader_handles_oversized_json_line_and_strips_ansi():
+    """单行 JSON-RPC 超过 StreamReader limit 时仍能完整解析；stderr_tail 剥离 ANSI 控制码。"""
+    import json
+    from types import SimpleNamespace
+    from anzhuo.codex import CodexConn
+
+    async def go():
+        reader = asyncio.StreamReader(limit=1024)
+        c = CodexConn("/work", lambda *a: None)
+        c.proc = SimpleNamespace(stdout=reader)
+        fut = asyncio.get_running_loop().create_future()
+        c._wait[1] = fut
+        big_payload = "x" * 200_000
+        line = (json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"blob": big_payload}}) + "\n").encode()
+        reader.feed_data(line)
+        reader.feed_eof()
+        await c._read()
+        msg = await fut
+        assert len(msg["result"]["blob"]) == 200_000
+
+        c._stderr.extend(b"\x1b[2m2026-12-13\x1b[0m \x1b[31mERROR\x1b[0m boom\n")
+        assert c.stderr_tail() == "2026-12-13 ERROR boom"
+
+    asyncio.run(go())
+
+
+def test_codex_ultra_and_persistent_effort_support_and_clamp():
+    """GPT-6.3 Astra 支持 ultra / persistent，Sol 仅支持到 ultra，非 Codex 引擎安全回落到 max。"""
+    from anzhuo import codex, report
+    from anzhuo.engines import EFFORTS
+    from anzhuo.engines.acp import thinking_value
+
+    assert EFFORTS["极限"] == "ultra"
+    assert EFFORTS["持续"] == "persistent"
+    assert report.EFFORT_CN["ultra"] == "极限"
+    assert report.EFFORT_CN["persistent"] == "持续"
+
+    assert codex.clamp_effort("gpt-6.3-astra", "persistent") == "persistent"
+    assert codex.clamp_effort("gpt-6.3-astra", "ultra") == "ultra"
+    assert codex.clamp_effort("gpt-6.2-sol", "persistent") == "ultra"
+    assert codex.clamp_effort("gpt-6.2-sol", "ultra") == "ultra"
+
+    opt = {"options": [{"value": "low"}, {"value": "medium"}, {"value": "high"}, {"value": "max"}]}
+    assert thinking_value("persistent", opt) == "max"
+    assert thinking_value("ultra", opt) == "max"

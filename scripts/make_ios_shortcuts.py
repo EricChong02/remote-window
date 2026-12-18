@@ -7,6 +7,18 @@ import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
+FALLBACK_MODELS = [
+    '自动选择',
+    'GPT-6.2 Sol',
+    'GPT-6.3 Astra',
+    'Gemini 4 Hydrogen',
+    'Gemini 4 Neon',
+    'Gemini 4 Carbon',
+]
+FALLBACK_EFFORTS = ['默认', '低', '中', '高', '很高', '最高', '极限', '持续工作']
+FALLBACK_PROJECTS = ['自动归类']
+FALLBACK_TEMPLATES = ['自定义要求', '总结＋待办', '帮我拟回复', '整理成工作记录', '排查截图问题']
+
 
 def attachment(value):
     return {"Value": value, "WFSerializationType": "WFTextTokenAttachment"}
@@ -103,8 +115,37 @@ def build(base, token, mode):
                 text += '\ufffc'
         return {'Value': {'string': text, 'attachmentsByRange': refs}, 'WFSerializationType': 'WFTextTokenString'}
 
+    def choose_remote_or_fallback(url_param, key, prompt, var_name, fallback_items):
+        """优先从远窗服务端拉取最新选项；若返回为空（如旧版服务或异常），自动回退到内置选项列表。"""
+        options = add('downloadurl', WFURL=url_param, WFHTTPMethod='GET')
+        remote = getkey(options, key)
+        count = add('count', Input=attachment(remote), WFCountType='Items')
+        cond = group()
+        add('conditional',
+            WFInput={'Type': 'Variable', 'Variable': attachment(typed(count, 'WFNumberContentItem'))},
+            WFCondition=2, WFNumberValue=0, WFControlFlowMode=0, GroupingIdentifier=cond)
+        picked_remote = add('choosefromlist', WFInput=attachment(remote),
+                            WFChooseFromListActionPrompt=prompt, WFChooseFromListActionSelectMultiple=False)
+        setvar(var_name, picked_remote)
+        add('conditional', WFControlFlowMode=1, GroupingIdentifier=cond)
+        picked_fallback = choose(fallback_items, prompt)
+        setvar(var_name, picked_fallback)
+        add('conditional', WFControlFlowMode=2, GroupingIdentifier=cond)
+
+    def only_when_new(on_new, alert_title, alert_message):
+        cond = group()
+        add('conditional',
+            WFInput={'Type': 'Variable', 'Variable': attachment(typed(variable('目标'), 'WFStringContentItem'))},
+            WFCondition=4, WFConditionalActionString=plain_text('新开对话'),
+            WFControlFlowMode=0, GroupingIdentifier=cond)
+        on_new()
+        add('conditional', WFControlFlowMode=1, GroupingIdentifier=cond)
+        add('alert', WFAlertActionTitle=alert_title, WFAlertActionMessage=alert_message,
+            WFAlertActionCancelButtonShown=False)
+        add('conditional', WFControlFlowMode=2, GroupingIdentifier=cond)
+
     names = {'share': '分享给远窗', 'voice': '语音交给远窗', 'screenshot': '截图交给远窗'}
-    add('comment', WFCommentActionText='私人指令，请勿转发。先交代事情，再确认发送；只有选择“发送”才上传。取消会退出。已有对话沿用原模型。')
+    add('comment', WFCommentActionText='私人指令，请勿转发。先交代事情，再确认发送；只有选择“发送”才上传。取消会退出。已有对话沿用原模型与项目。')
     shared = {'Type': 'ExtensionInput'}
     # 操作按钮路径先听用户说话，不先联网或弹设置菜单。
     if mode == 'voice':
@@ -116,7 +157,9 @@ def build(base, token, mode):
                    WFAskActionDefaultAnswer='请根据截图排查原因并给出操作步骤' if mode == 'screenshot' else '')
     setvar('要求', text)
     literal('目标', '新开对话')
+    literal('项目', '自动归类')
     literal('模型', '自动选择')
+    literal('深度', '默认')
     literal('任务', '排查截图问题' if mode == 'screenshot' else '自定义要求')
     endpoint = base.rstrip('/') + '/_x/q/' + token
     repeat = group()
@@ -124,18 +167,28 @@ def build(base, token, mode):
     condition = group()
     add('conditional', WFInput={'Type': 'Variable', 'Variable': attachment(typed(variable('目标'), 'WFStringContentItem'))}, WFCondition=4,
         WFConditionalActionString=plain_text('新开对话'), WFControlFlowMode=0, GroupingIdentifier=condition)
+    depth_cond = group()
+    add('conditional', WFInput={'Type': 'Variable', 'Variable': attachment(typed(variable('深度'), 'WFStringContentItem'))}, WFCondition=4,
+        WFConditionalActionString=plain_text('默认'), WFControlFlowMode=0, GroupingIdentifier=depth_cond)
     setvar('模型说明', variable('模型'))
+    add('conditional', WFControlFlowMode=1, GroupingIdentifier=depth_cond)
+    setvar('模型说明', add('gettext', WFTextActionText=composed([variable('模型'), ' · ', variable('深度')])))
+    add('conditional', WFControlFlowMode=2, GroupingIdentifier=depth_cond)
+    setvar('项目说明', variable('项目'))
     add('conditional', WFControlFlowMode=1, GroupingIdentifier=condition)
     literal('模型说明', '沿用原对话模型')
+    literal('项目说明', '沿用原对话项目')
     add('conditional', WFControlFlowMode=2, GroupingIdentifier=condition)
     menu = group()
-    items = ['发送', '修改要求', '更换模型', '补充已有任务／新开', '选择任务模板']
+    items = ['发送', '修改要求', '更换模型', '思考深度', '选择项目', '补充已有任务／新开', '选择任务模板']
     prompt = composed(['要求：', variable('要求'), '\n\n去向：', variable('目标'),
-                       '\n模型：', variable('模型说明'), '\n任务：', variable('任务')])
+                       '\n项目：', variable('项目说明'), '\n模型：', variable('模型说明'),
+                       '\n任务：', variable('任务')])
     add('choosefrommenu', WFMenuPrompt=prompt, WFMenuItems=items, WFControlFlowMode=0, GroupingIdentifier=menu)
     branch(menu, '发送')
     fields = []
-    for key, name in [('text', '要求'), ('target', '目标'), ('template', '任务'), ('model', '模型')]:
+    for key, name in [('text', '要求'), ('target', '目标'), ('project', '项目'),
+                      ('template', '任务'), ('model', '模型'), ('effort', '深度')]:
         fields.append({'WFItemType': 0, 'WFKey': plain_text(key), 'WFValue': token_text(variable(name))})
     if mode != 'voice':
         fields.append({'WFItemType': 5, 'WFKey': plain_text('file'), 'WFValue': {
@@ -169,21 +222,31 @@ def build(base, token, mode):
                  WFAskActionDefaultAnswer=token_text(variable('要求')))
     setvar('要求', edited)
     branch(menu, '更换模型')
-    condition = group()
-    add('conditional', WFInput={'Type': 'Variable', 'Variable': attachment(typed(variable('目标'), 'WFStringContentItem'))}, WFCondition=4,
-        WFConditionalActionString=plain_text('新开对话'), WFControlFlowMode=0, GroupingIdentifier=condition)
-    model = choose(['自动选择', 'GPT', 'Gemini'], '新对话使用哪个模型？')
-    setvar('模型', model)
-    add('conditional', WFControlFlowMode=1, GroupingIdentifier=condition)
-    add('alert', WFAlertActionTitle='沿用已有模型', WFAlertActionMessage='补充已有任务会沿用原模型。要换模型，请先在“补充已有任务／新开”中选择“新开对话”。', WFAlertActionCancelButtonShown=False)
-    add('conditional', WFControlFlowMode=2, GroupingIdentifier=condition)
+    only_when_new(
+        lambda: choose_remote_or_fallback(endpoint + '/options', 'models', '新对话使用哪个模型？', '模型', FALLBACK_MODELS),
+        '沿用已有模型',
+        '补充已有任务会沿用原模型。要换模型，请先在“补充已有任务／新开”中选择“新开对话”。',
+    )
+    branch(menu, '思考深度')
+    def pick_effort():
+        encoded = add('urlencode', WFInput=token_text(variable('模型')), WFEncodeMode='Encode')
+        choose_remote_or_fallback(composed([endpoint + '/options?model=', encoded]),
+                                  'efforts', '选择思考深度', '深度', FALLBACK_EFFORTS)
+    only_when_new(
+        pick_effort,
+        '沿用已有设置',
+        '补充已有任务会沿用原对话设置。要调整思考深度，请先在“补充已有任务／新开”中选择“新开对话”。',
+    )
+    branch(menu, '选择项目')
+    only_when_new(
+        lambda: choose_remote_or_fallback(endpoint + '/options', 'projects', '归类到哪个项目？', '项目', FALLBACK_PROJECTS),
+        '沿用已有项目',
+        '补充已有任务会沿用原对话项目。要选项目，请先在“补充已有任务／新开”中选择“新开对话”。',
+    )
     branch(menu, '补充已有任务／新开')
-    options = add('downloadurl', WFURL=endpoint + '/options', WFHTTPMethod='GET')
-    target = add('choosefromlist', WFInput=attachment(getkey(options, 'targets')),
-                 WFChooseFromListActionPrompt='发到哪里？', WFChooseFromListActionSelectMultiple=False)
-    setvar('目标', target)
+    choose_remote_or_fallback(endpoint + '/options', 'targets', '发到哪里？', '目标', ['新开对话'])
     branch(menu, '选择任务模板')
-    template = choose(['自定义要求', '总结＋待办', '帮我拟回复', '整理成工作记录', '排查截图问题'], '需要什么结果？')
+    template = choose(FALLBACK_TEMPLATES, '需要什么结果？')
     setvar('任务', template)
     add('choosefrommenu', WFControlFlowMode=2, GroupingIdentifier=menu)
     add('repeat.count', WFControlFlowMode=2, GroupingIdentifier=repeat)

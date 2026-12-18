@@ -12,7 +12,8 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .. import engines
+from .. import claude_translate, thread
+from .. import codex as codex_conn, engines
 from ..engines import EFFORTS, MODELS
 from ..commands import Cmd
 from ..dingtalk import Incoming
@@ -138,7 +139,7 @@ class ActionsMixin:
             # 定时任务的完整回执含任务原文；只保存界面需要的时间。
             if result.get("scheduled"):
                 result = {**result, "scheduled": {"next_at": result["scheduled"]["next_at"]}}
-            stored = result if result.get("ok") else {"ok": False, "error": "服务器未接受这次发送，请检查内容后重试"}
+            stored = result if result.get("ok") or status == 422 else {"ok": False, "error": "服务器未接受这次发送，请检查内容后重试"}
             receipts[rid] = {"at": time.time(), "result": stored, "status": status}
             self._save()
             return result, status
@@ -167,16 +168,40 @@ class ActionsMixin:
         return web.json_response(result, headers={"Cache-Control": "no-store"})
 
     async def _dispatch_send(self, request: web.Request, data: dict, streamed_files: list[str]) -> web.Response:
+        try:
+            return await self._send_translated(request, data, streamed_files)
+        except claude_translate.TranslationError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=422)
+
+    async def _send_translated(self, request: web.Request, data: dict, streamed_files: list[str]) -> web.Response:
         text = str(data.get("text") or "").strip()
         acct = request.get("acct", "")
         if self.role(acct) != "admin":
             return await self._send_fenced(request, acct, data, text, streamed_files)
+        claude_on = getattr(getattr(self.bridge, "cfg", None), "claude_enabled", True)
+        if not data.get("num") and self._retired_claude(data):
+            msg = "Claude 已下线，请改用 GPT 或 Gemini。" if not claude_on else "此型号已下线，请刷新后选择 Sonnet、Opus 或 Fable。"
+            return web.json_response({"ok": False, "error": msg}, status=422)
+        manual_claude = not data.get("num") and self._model_effort(data)[0] in MODELS.values()
+        if not claude_on and manual_claude:
+            return web.json_response({"ok": False, "error": "Claude 已下线，请改用 GPT 或 Gemini。"}, status=400)
         if data.get("num") and hasattr(self.bridge, "registry"):
             target = self.bridge.registry.get(int(data["num"]))
             if target and target.owner != request.get("owner", "admin"):
                 raise web.HTTPNotFound()
-            if target and self._relay_latest(target).engine == "claude":
-                return web.json_response({"ok": False, "error": "该历史 Claude 对话为只读状态（本机已卸载 Claude），请新开 GPT / Gemini 对话，或点右上角接力到 GPT / Gemini。"}, status=400)
+            latest = self._relay_latest(target) if target else None
+            manual_claude = bool(latest and latest.engine == "claude")
+            if latest and manual_claude and not claude_on:
+                return web.json_response({"ok": False, "error": "Claude 已下线，这段历史对话仅只读，请在右上角选择 GPT 或 Gemini 接力。"}, status=400)
+            if latest and thread.archived(latest):
+                return web.json_response({"ok": False, "error": "这段 Claude 对话只剩归档，请在右上角选择模型接力。"}, status=400)
+            if target and target.forking and target.fork_from and (
+                target.engine == engines.CODEX.name or (target.engine == "gemini" and bool(target.acp_id))
+            ):
+                src = self.bridge.registry.get(target.fork_from)
+                live = getattr(getattr(self.bridge, "runner", None), "live", {})
+                if src and (src.status in ("running", "queued") or src.num in live):
+                    return web.json_response({"ok": False, "error": f"原对话 #{src.num}「{src.name}」还在运行中，请等它这一轮跑完（或先停止它）再发消息。"}, status=400)
         from ..task_groups import selected_project
         try:
             project = selected_project(getattr(self.bridge, "cfg", None), data.get("project")) if not data.get("num") else ""
@@ -184,13 +209,13 @@ class ActionsMixin:
             return web.json_response({"ok": False, "error": str(exc)}, status=400)
         from ..schedules import parse_request
         try:
-            plan = parse_request(text)
+            plan = None if manual_claude else parse_request(text)
             if plan:
                 if data.get("images") or data.get("files") or streamed_files:
                     raise ValueError("定时任务请先用文字创建；需要的文件放在工作目录中")
                 from ..intent import inline_overrides
                 m, e = inline_overrides(text)
-                model = m if engines.engine_of(m) else "auto"
+                model = m if engines.engine_of(m) or m in MODELS.values() else "auto"
                 plan.update(target=data.get("num"), model=data.get("model") or model, effort=data.get("effort") or e or "medium",
                             folder=data.get("folder") if data.get("folder") in self.bridge.cfg.folders else "")
                 if project:
@@ -214,12 +239,12 @@ class ActionsMixin:
         if num:
             if hasattr(b, "registry") and (session := b.registry.get(int(num))):
                 num = self._relay_latest(session).num
-            busy = int(num) in b.runner.turns
+            inc.injected = int(num) in b.runner.turns  # 兼容旧入口，实际提交后由 Runner 结果覆盖
             await b.message(Cmd("message", num=int(num), text=text), inc, routed=True)
-            return web.json_response({"ok": True, "injected": busy})
+            return web.json_response({"ok": True, "injected": inc.injected})
         folder = str(data.get("folder") or "").strip()
         kind = None
-        if pre := await self._ext_prepare(data, text):
+        if not manual_claude and (pre := await self._ext_prepare(data, text)):
             # 扩展接了（比如“接着做某门课”）：照它说的文件夹、开场白、档位开
             folder, kind = str(pre.get("folder") or ""), pre.get("kind")
             inc.text = text = str(pre.get("text") or text)
@@ -257,8 +282,8 @@ class ActionsMixin:
         return None
 
     async def _send_fenced(self, request: web.Request, acct: str, data: dict, text: str, streamed: list[str]) -> web.Response:
-        """受限账号暂不可用：本机已卸载 Claude，其他引擎暂未启用受限沙箱。"""
-        return web.json_response({"ok": False, "error": "本机已卸载 Claude，受限账号暂不可用"}, status=403)
+        """受限账号暂不可用：本次仅恢复管理员手动对话。"""
+        return web.json_response({"ok": False, "error": "受限账号暂不可用"}, status=403)
 
     def _check_account_model(self, acct, data):
         allowed = self.accounts.get(acct, {}).get("allowed_models")
@@ -267,10 +292,21 @@ class ActionsMixin:
             raise web.HTTPForbidden(text="这个账号不能使用该模型")
 
     @staticmethod
+    def _retired_claude(data: dict) -> bool:
+        model = str(data.get("model") or "").lower()
+        return model == "haiku" or (model.startswith("claude-") and model not in MODELS.values())
+
+    @staticmethod
     def _model_effort(data: dict) -> tuple[str | None, str | None]:
-        """网页上选的模型（opus / sonnet / haiku）和深度（low…max）；没选或不认得的返回 None。"""
+        """网页上选的模型（sonnet / opus / fable）和深度（low…max）；没选或不认得的返回 None。"""
         m = str(data.get("model") or "")
-        return (m if engines.engine_of(m) else MODELS.get(m)), next((v for v in EFFORTS.values() if v and v == data.get("effort")), None)
+        pick = m if engines.engine_of(m) or m in MODELS.values() else MODELS.get(m)
+        if m == "claude":
+            pick = MODELS["sonnet"]
+        effort = next((v for v in EFFORTS.values() if v and v == data.get("effort")), None)
+        if pick in MODELS.values() and effort in ("ultra", "persistent"):
+            effort = "max"
+        return pick, effort
 
     async def _api_settings(self, request: web.Request) -> web.Response:
         """改某个对话的模型和思考深度，下一轮起生效（正在做的这一轮不变）。"""
@@ -281,7 +317,13 @@ class ActionsMixin:
             raise web.HTTPNotFound()
         data = await request.json()
         self._check_account_model(request.get("acct", ""), data)
+        claude_on = getattr(getattr(self.bridge, "cfg", None), "claude_enabled", True)
+        if self._retired_claude(data):
+            msg = "Claude 已下线，请改用 GPT 或 Gemini。" if not claude_on else "请重新选择 Claude 型号"
+            return web.json_response({"ok": False, "error": msg}, status=422)
         model, effort = self._model_effort(data)
+        if not claude_on and (s.engine == "claude" or model in MODELS.values()):
+            return web.json_response({"ok": False, "error": "Claude 已下线，请改用 GPT 或 Gemini。"}, status=400)
         if not engines.can_switch_model(s.engine, model):
             model = None   # 一个对话从头到尾用同一家：中途不在 Claude 和 GPT 之间换
         s.model = model or s.model
@@ -289,6 +331,13 @@ class ActionsMixin:
         if s.engine in (engines.CODEX.name, "gemini") and em in engine_model_choices(s.engine, include_fallback=True):
             s.model = em   # 同引擎在型号之间换（如 Sol / Astra 或 Hydrogen / Neon / Carbon），下一轮起生效
         s.effort = effort or s.effort
+        if s.engine == "claude":
+            if s.effort in ("ultra", "persistent"):
+                s.effort = "max"
+            if model and s.limit_model and s.limit_model not in model:
+                s.limit_until, s.limit_model = 0, ""
+        if s.engine == engines.CODEX.name and s.effort:
+            s.effort = codex_conn.clamp_effort(s.model, s.effort) or s.effort
         self.bridge.registry.save()
         self._threads.pop(s.num, None)
         return web.json_response({"ok": True})
@@ -343,7 +392,11 @@ class ActionsMixin:
     async def _api_compact(self, request: web.Request) -> web.Response:
         if not self._same_origin(request):
             raise web.HTTPForbidden()
-        msg = await self.bridge.compact(int(request.match_info["num"]), via="web")
+        num = int(request.match_info["num"])
+        s = self.bridge.registry.get(num) if hasattr(self.bridge, "registry") else None
+        if s and s.engine == "claude" and not getattr(getattr(self.bridge, "cfg", None), "claude_enabled", True):
+            return web.json_response({"ok": False, "error": "Claude 已下线，历史对话不支持压缩。"}, status=400)
+        msg = await self.bridge.compact(num, via="web")
         return web.json_response({"ok": True, "message": msg})
 
     async def _api_relay(self, request: web.Request) -> web.Response:
@@ -369,5 +422,6 @@ class ActionsMixin:
             raise web.HTTPForbidden()
         num = int(request.match_info["num"])
         self.bridge.outgoing.pop(num, None)  # stop 同时撤掉这时已排队的消息。
-        stopped = await self.bridge.runner.stop(num)
+        pending = getattr(self.bridge, "_claude_sends", {}).pop(num, None)
+        stopped = await self.bridge.runner.stop(num) or bool(pending and pending.locked())
         return web.json_response({"ok": True, "stopped": stopped})

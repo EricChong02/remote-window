@@ -21,6 +21,7 @@ from aiohttp import web
 from .. import thread, translate, usage
 from ..engines.base import strip_handoff
 from ..push import Push
+from ..relay import RELAY
 from ..searchindex import SearchIndex
 from ..speech import Speech
 from ..ext import STATIC_FILE, Routes
@@ -91,6 +92,7 @@ class Web(AuthMixin, AudioMixin, TurnsMixin, ThreadsMixin, ListingMixin, Actions
             self._zh = {}
         self._zh_revision = 0
         self._zh_busy: set[str] = set()
+        self._claude_zh_tasks: dict[str, asyncio.Task[str]] = {}
         self._zh_save_pending = False
         self._zh_failed: set[str] = set()  # 译不出来的不再反复试（免得英文、“翻译中”来回闪）
         self.search_index = SearchIndex(data_dir / "search.db")   # 搜索用：各对话里说过的话
@@ -165,7 +167,7 @@ class Web(AuthMixin, AudioMixin, TurnsMixin, ThreadsMixin, ListingMixin, Actions
         """对话登记里记的归属：admin 账号的一律记 "admin"（钉钉开的也是），别的账号记账号名。"""
         return "admin" if self.role(acct) == "admin" else acct
 
-    async def notify(self, owner: str, title: str, body: str, num: int | None = None) -> int:
+    async def notify(self, owner: str, title: str, body: str, num: int | None = None, *, review=False) -> int:
         """手机通知只发给这个对话所属账号登录的设备。没对上设备的老订阅算 admin 的。"""
         mine, others = set(), set()
         for sid, d in self.store.get("devices", {}).items():
@@ -173,6 +175,8 @@ class Web(AuthMixin, AudioMixin, TurnsMixin, ThreadsMixin, ListingMixin, Actions
                 (mine if self.owner_key(self._acct_of(sid)) == owner else others).add(d["endpoint"])
         targets = [x["endpoint"] for x in self.push.subs
                    if x["endpoint"] in mine or (owner == "admin" and x["endpoint"] not in others)]
+        if review:
+            return await self.push.send(title, body, only=mine, review=True)
         return await self.push.send(title, body, num, only=set(targets))
 
     def quota(self, acct: str) -> dict | None:
@@ -234,10 +238,14 @@ class Web(AuthMixin, AudioMixin, TurnsMixin, ThreadsMixin, ListingMixin, Actions
         # 点通知：先把要打开的对话编号记进缓存（iPhone 冷启动时不一定带上地址），再叫醒已开着的页面或新开一个
         js = """self.addEventListener('push', e => {
   const d = e.data ? e.data.json() : {};
-  e.waitUntil(self.registration.showNotification(d.title || '远窗', {body: d.body || '', tag: d.tag || undefined, data: {num: d.num || null}, icon: '/_x/icon.png'}));
+  e.waitUntil(self.registration.showNotification(d.title || '远窗', {body: d.body || '', tag: d.tag || undefined, data: {num: d.num || null, review: !!d.review}, icon: '/_x/icon.png'}));
 });
 self.addEventListener('notificationclick', e => {
   e.notification.close();
+  if (e.notification.data && e.notification.data.review) {
+    e.waitUntil(clients.openWindow('/_x/ext/course/reviews'));
+    return;
+  }
   const n = e.notification.data && e.notification.data.num;
   e.waitUntil((async () => {
     if (n) await (await caches.open('anzhuo')).put('/_x/__open', new Response(String(n)));
@@ -283,6 +291,10 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
         """对话列表的“指纹”：谁在做、做到第几步、等不等你、更新时间；变了就叫网页刷新列表。"""
         b = self.bridge
         out = []
+        if owner == "admin":
+            now = time.time()
+            valid = tuple(k for k, (_, r) in getattr(b.runner, "limits", {}).items() if (usage.reset_epoch(r, now) or now + 1) > now)
+            out.append((getattr(b.runner, "claude_checked_at", 0), getattr(b.runner, "claude_check_failed", False), valid))
         for s in b.registry.sessions.values():
             if s.owner != owner:
                 continue
@@ -308,7 +320,9 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
         s, t = b.registry.get(num), b.runner.turns.get(num)
         recs = len(list(self.turns_dir.glob(f"{num}-*.json"))) if s else 0
         cc_mtime = self._cc_mtime(s)
-        return json.dumps([self._zh_revision, s.updated if s else 0, s.relay_to if s else 0, len(t.timeline) if t else -1, bool(t and t.confirm),
+        selection = (s.model, s.effort, getattr(b.runner, "claude_checked_at", 0),
+                     getattr(b.runner, "claude_check_failed", False)) if s and s.engine == "claude" else None
+        return json.dumps([self._zh_revision, selection, num in getattr(b.runner, "finishing", ()), s.updated if s else 0, s.relay_to if s else 0, len(t.timeline) if t else -1, bool(t and t.confirm),
                            (len(t.steps), t.steps[-1:], t.plan) if t else None,
                            len(b.outgoing.get(num, [])), recs, s.rewind_at if s else "", len(b.runner.queued(num)),
                            s.limit_until if s else 0, s.auto_resume if s else True, cc_mtime, int(time.time() // 3600),
@@ -317,7 +331,7 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
 
     async def _api_events(self, request: web.Request) -> web.StreamResponse:
         """实时推送（Server-Sent Events）：列表变了发 s，打开的对话有新步骤 / 做完了发 t，正在写的回复发 p（带全文）。
-        网页收到就当场更新，不用每几秒问一次。每 15 秒发个空行保活（外网服务器那边 120 秒没动静会断）。"""
+        网页收到就当场更新，不用每几秒问一次。打开对话时独立推送活动状态，列表每 15 秒保活（外网服务器那边 120 秒没动静会断）。"""
         num = int(request.query.get("num") or 0)
         owner = request.get("owner", "admin")
         if num and not self.bridge.registry.mine(num, owner):
@@ -326,7 +340,8 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
                                            "X-Accel-Buffering": "no"})
         await resp.prepare(request)
         last_s = last_t = last_p = last_th = None
-        beat = time.time()
+        beat = time.monotonic()
+        last_run = None
         try:
             while True:
                 sig_s = self._sig_sessions(owner)
@@ -341,6 +356,14 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
                             await resp.write(b"event: t\ndata: 1\n\n")
                         last_t = sig_t
                     t = self.bridge.runner.turns.get(num)
+                    # 独立于整段历史和翻译，心跳本身不能算作任务活动。
+                    active = t if t and t.request != RELAY else None
+                    run = (active.started, bool(active.confirm)) if active else ()
+                    if run != last_run or time.monotonic() - beat >= (4 if active else 12):
+                        idle = max(0, int(time.time() - (active.last_at or active.started))) if active else None
+                        data = {"idle": idle, "confirm": bool(active and active.confirm)}
+                        await resp.write(b"event: activity\ndata: " + json.dumps(data).encode() + b"\n\n")
+                        last_run, beat = run, time.monotonic()
                     part = strip_handoff(t.partial) if t else ""
                     if part != last_p:
                         await resp.write(b"event: p\ndata: " + json.dumps({"text": part}, ensure_ascii=False).encode() + b"\n\n")
@@ -351,9 +374,9 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
                     if th_val != last_th:
                         await resp.write(b"event: th\ndata: " + json.dumps({"text": th_val[0], "wait": th_val[1]}, ensure_ascii=False).encode() + b"\n\n")
                         last_th = th_val
-                if time.time() - beat > 15:
+                if not num and time.monotonic() - beat > 15:
                     await resp.write(b": ping\n\n")
-                    beat = time.time()
+                    beat = time.monotonic()
                 await asyncio.sleep(0.4)
         except (ConnectionResetError, asyncio.CancelledError):
             pass
@@ -363,6 +386,8 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
     @web.middleware
     async def _guard(self, request: web.Request, handler):
         if request.path in self.public:
+            return await handler(request)
+        if request.path.startswith(f"{self.px}/vendor/katex/"):   # 本地 KaTeX 静态资源：主界面与公开分享页共用
             return await handler(request)
         if request.path.startswith(f"{self.px}/q/"):   # 快捷指令上传：令牌就是凭据，不走登录
             return await handler(request)
@@ -402,6 +427,7 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
         app.router.add_get(f"{P}/manifest.json", self._manifest)
         app.router.add_get(f"{P}/sw.js", self._sw)
         app.router.add_get(f"{P}/vendor/mermaid.min.js", self._vendor_mermaid)
+        app.router.add_get(f"{P}/vendor/katex/{{file:.+}}", self._vendor_katex)
         app.router.add_get(f"{P}/health", self._health)
         app.router.add_get(f"{P}/api/push/key", self._api_push_key)
         app.router.add_post(f"{P}/api/push", self._api_push)
@@ -422,6 +448,7 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
         app.router.add_get(f"{P}/api/events", self._api_events)
         app.router.add_get(f"{P}/api/uimg/{{num:\\d+}}/{{uuid}}/{{k:\\d+}}", self._api_uimg)
         app.router.add_get(f"{P}/api/thread/{{num:\\d+}}", self._api_thread)
+        app.router.add_post(f"{P}/api/chapters/{{num:\\d+}}", self._api_chapters)
         app.router.add_post(f"{P}/api/manage/{{num:\\d+}}", self._api_manage)
         app.router.add_post(f"{P}/api/speech/{{num:\\d+}}", self._api_speech)
         app.router.add_post(f"{P}/api/speech/release", self._release_speech)
@@ -454,8 +481,11 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
         app.router.add_get(f"{P}/api/admin/prefs", self._api_prefs)        # 设置（只有 admin：路径在 /api/admin 下）
         app.router.add_post(f"{P}/api/admin/prefs", self._api_prefs)
         app.router.add_get(f"{P}/admin/settings.js", self._settings_js)
+        async def _gone(_):
+            return web.Response(status=404, text="Not Found")
+
         app.router.add_get(P, self._to_app)
-        app.router.add_get(f"{P}/t/{{tid}}", self._turn_page)
+        app.router.add_get(f"{P}/t/{{tid}}", _gone)
         app.router.add_get(f"{P}/t/{{tid}}/img/{{i:\\d+}}", self._turn_image)
         app.router.add_get(f"{P}/t/{{tid}}/file/{{i:\\d+}}", self._turn_file)
         # 网页里下文件走 /_x 外面的地址：iPhone、iPad 从主屏幕打开的远窗，点范围外的链接会弹出带“完成”的浏览页，
@@ -490,6 +520,24 @@ self.addEventListener('activate', e => e.waitUntil(clients.claim()));
                      Path(__file__).resolve().parent.parent / "static" / "vendor" / "mermaid.min.js"):
             if path.is_file():
                 return web.FileResponse(path, headers={"Content-Type": "application/javascript; charset=utf-8",
+                                                       "Cache-Control": "public, max-age=604800"})
+        raise web.HTTPNotFound()
+
+    async def _vendor_katex(self, request: web.Request) -> web.StreamResponse:
+        """同源提供本地 KaTeX 脚本、样式与字体（主界面与分享页免外网直接渲染数学公式）。"""
+        rel = request.match_info["file"]
+        if not STATIC_FILE.fullmatch(rel) or ".." in rel.split("/"):
+            raise web.HTTPNotFound()
+        mime = {".js": "application/javascript; charset=utf-8",
+                ".css": "text/css; charset=utf-8",
+                ".woff2": "font/woff2"}.get(Path(rel).suffix.lower())
+        if not mime:
+            raise web.HTTPNotFound()
+        for base in (self.store_path.parent / "vendor" / "katex",
+                     Path(__file__).resolve().parent.parent / "static" / "vendor" / "katex"):
+            path = base / rel
+            if path.is_file():
+                return web.FileResponse(path, headers={"Content-Type": mime,
                                                        "Cache-Control": "public, max-age=604800"})
         raise web.HTTPNotFound()
 

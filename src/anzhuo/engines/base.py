@@ -131,6 +131,45 @@ IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 GIVE_EXT = IMG_EXT + (".zip", ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv", ".pptx", ".ppt", ".mp4", ".mov", ".mp3", ".7z", ".tar", ".gz")
 LINK = re.compile(r"\[([^\]]+)\]\((file://[^\n)]+|/[^)\s]+|~/[^)\s]+|[A-Za-z]:[\\/][^)\s]+)\)", re.I)
 HANDOFF_LINE = re.compile(r"^\s*交给你[:：]\s*(.*)$")
+WEB_EXT = (".html", ".htm")
+MEDIA_EXT = (".mp4", ".mov", ".mp3")
+ATTACHMENT_MARKDOWN = re.compile(
+    r"(?P<code>^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}(?P=fence)[`~]*[ \t]*$|\Z)"
+    r"|(?P<ticks>`+)[^\n]*?(?P=ticks))"
+    r"|(?<!\\)(?P<image>!?)\[(?P<label>[^\]\n]*)\]\("
+    r"(?:<(?P<angle>(?:sandbox:|file://|/|~/|[A-Za-z]:[\\/])[^<>\r\n]+)>"
+    r"|(?P<plain>(?:sandbox:|file://|/|~/|[A-Za-z]:[\\/])(?:[^()\r\n]|\([^()\r\n]*\))+))\)",
+    re.M | re.I,
+)
+
+
+def replace_attachment_links(text: str, replace) -> str:
+    """只解析正文链接。读历史时只匹配当轮附件，不能重新打开原路径。"""
+    if "](" not in text:
+        return text
+
+    def visit(match: re.Match[str]) -> str:
+        if match["code"]:
+            return match[0]
+        raw = match["angle"] or match["plain"]
+        sandbox = raw.lower().startswith("sandbox:")
+        if sandbox and not raw[8:].startswith("/"):
+            return match[0]
+        if raw.startswith("//") or re.search(r"#L\d+(?:-L?\d+)?$", raw, re.I):
+            return match[0]
+        try:
+            path = unquote(raw[8:]) if sandbox else _local_path(raw)
+        except ValueError:
+            return match[0]
+        if not sandbox and not raw.lower().startswith("file://"):
+            path = unquote(path)
+        if not path or "\x00" in path:
+            return match[0]
+        if not sandbox and Path(path).suffix.lower() not in GIVE_EXT + WEB_EXT:
+            return match[0]
+        return replace(bool(match["image"]), match["label"], path, match[0])
+
+    return ATTACHMENT_MARKDOWN.sub(visit, text)
 
 
 def _local_path(raw: str) -> str:
@@ -197,17 +236,26 @@ def handoff(text: str, cwd: str) -> tuple[str, list[str], list[str]]:
         fp = Path(local).expanduser()
         if not fp.is_absolute():
             fp = Path(cwd) / fp
-        if not fp.is_file() or str(fp) in imgs + files:
-            return fp.is_file()
+        try:
+            if not fp.is_file():
+                return False
+        except (OSError, ValueError):
+            return False
+        if str(fp) in imgs + files:
+            return True
         (imgs if fp.suffix.lower() in IMG_EXT else files).append(str(fp))
         return True
 
-    def replace_link(m: re.Match[str]) -> str:
-        local = _local_path(m.group(2))
-        if local and Path(local).suffix.lower() in GIVE_EXT and take(local):
-            return f"**{m.group(1)}**"
-        return m.group(0)
+    def register(image: bool, label: str, path: str, markup: str) -> str:
+        ext = Path(path).suffix.lower()
+        if ext in (IMG_EXT if image else GIVE_EXT + WEB_EXT) and take(path):
+            # 保留预览在正文中的位置，老式下载链接仍显示标题和底部文件卡。
+            if (not image and ext not in MEDIA_EXT + WEB_EXT
+                    and "](<" not in markup and "](sandbox:" not in markup.lower()):
+                return f"**{label}**"
+        return markup
 
+    text = replace_attachment_links(text, register)
     keep = []
     for line in text.splitlines():
         m = HANDOFF_LINE.match(line)
@@ -216,5 +264,5 @@ def handoff(text: str, cwd: str) -> tuple[str, list[str], list[str]]:
                 if raw:
                     take(raw)
             continue
-        keep.append(LINK.sub(replace_link, line))
+        keep.append(line)
     return "\n".join(keep).strip(), imgs, files

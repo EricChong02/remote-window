@@ -101,16 +101,26 @@ const bindRelayAlts=()=>{},qline=x=>x.name,wan=String,relayAlt=()=>'';
 def test_completion_notice_expires_without_click_even_after_background():
     from anzhuo import __file__ as package
     source = (Path(package).parent / 'static/app/core.js').read_text()
-    fn = source[source.index('let limits = [], usageOpen'):source.index('function watchStatus()')]
-    program = """const assert=require('node:assert/strict');let now=1000,timer;
+    fn = source[source.index('let limits = [], usageOpen'):source.index('const size = n =>')]
+    program = """const assert=require('node:assert/strict');let now=1000,timer,sel=1,sessions=[];
 Date.now=()=>now;const listeners={}; const addEventListener=(k,f)=>listeners[k]=f;
-const el={className:'',hidden:true,onclick:null,classList:{remove:()=>{}}}; const $=()=>el;
+const el={className:'',hidden:true,onclick:null,innerHTML:'',classList:{remove:()=>{}}}; const $=()=>el;
+const document={title:''},navigator={};
 const esc=String,openSession=()=>{};const clearTimeout=()=>{},setTimeout=(f,ms)=>{timer=f; assert.equal(ms,4000);return 1;};
 const requestAnimationFrame=()=>{throw Error('不能在延迟的动画帧里重新显示');};
 """ + fn + """
-notice({num:1,name:'任务完成',status:'idle'});assert.equal(el.hidden,false);timer();assert.equal(el.hidden,true);
-notice({num:2,name:'后台完成',status:'idle'});now+=5000;listeners.visibilitychange();assert.equal(el.hidden,true);
-notice({num:3,name:'返回页面',status:'idle'});now+=5000;listeners.pageshow();assert.equal(el.hidden,true);
+notice({num:1,name:'任务完成',status:'idle'});assert.equal(el.hidden,true);
+notice({num:2,name:'有建议',status:'idle',suggest:true});assert.equal(el.hidden,true);
+sessions=[{num:1,name:'当前对话',status:'running'},{num:2,name:'后台对话',status:'running'}];
+watchStatus();
+sessions=[{num:1,name:'当前对话',status:'awaiting'},{num:2,name:'后台对话',status:'idle',unread:true}];
+watchStatus();assert.equal(el.hidden,true);assert.equal(document.title,'(2) 远窗');
+sessions=[{num:1,name:'当前对话',status:'idle'},{num:2,name:'后台对话',status:'running'}];
+watchStatus();
+sessions=[{num:1,name:'当前对话',status:'idle'},{num:2,name:'后台对话',status:'awaiting'}];
+watchStatus();assert.equal(el.hidden,false);timer();assert.equal(el.hidden,true);
+notice({num:2,name:'后台出错',status:'error'});now+=5000;listeners.visibilitychange();assert.equal(el.hidden,true);
+notice({num:3,name:'额度用完',status:'paused'});now+=5000;listeners.pageshow();assert.equal(el.hidden,true);
 console.log('PASS');
 """
     assert 'PASS' in subprocess.check_output([shutil.which('node'), '-e', program], text=True)
@@ -122,8 +132,61 @@ def test_streamed_answer_is_full_text_outside_work_process():
     fn = source[source.index('function showPartial()'):source.index('// 点手机通知进来')]
     program = """const assert=require('node:assert/strict');let attached=false;
 let partialText='完整正文'.repeat(3000); const md=x=>x;
-const el={innerHTML:'',className:''}; const live={insertAdjacentElement:(where,x)=>{attached=where==='beforebegin';}};
+const el={innerHTML:'',className:'',dataset:{}}; const live={insertAdjacentElement:(where,x)=>{attached=where==='beforebegin';}};
 const calls=[]; const feedScroll={sync:()=>calls.push('sync'),restore:()=>calls.push('restore')};
 const document={querySelector:s=>s==='.live'?live:null,createElement:()=>el};const $=()=>({});
 """ + fn + "showPartial();assert(attached);assert(el.innerHTML.includes(partialText));assert.deepEqual(calls,['sync','restore']);console.log('PASS');"
     assert 'PASS' in subprocess.check_output([shutil.which('node'), '-e', program], text=True)
+
+
+def test_long_plain_text_is_open_while_streaming_and_after_completion():
+    from anzhuo.webui import APP_DIR
+    js = (APP_DIR / 'core.js').read_text()
+    markdown = js[js.index('const CALLOUT_LABELS'):js.index('// 数学公式按需懒加载')]
+    program = "const esc = s => s;\n" + markdown + r"""
+const assert = require('node:assert/strict');
+for (const lang of ['', 'TEXT', 'txt', 'plaintext', 'plain', 'python']) {
+  const draft = '```' + lang + '\n' + '示例\n'.repeat(10);
+  for (const text of [draft, draft + '```']) {
+    const html = md(text);
+    assert.equal(html.startsWith('<details class="code" open>'), lang !== 'python');
+    assert(html.includes('<pre>示例'));
+  }
+}
+"""
+    subprocess.run([shutil.which('node'), '-e', program], check=True)
+
+
+@pytest.mark.parametrize('result', ['', '课堂作业设计'])
+def test_title_once_across_followups_and_restart(tmp_path, monkeypatch, result):
+    from anzhuo.sessions import Job, Registry, Runner, Session
+
+    path = tmp_path / 'sessions.json'
+    registry = Registry(path)
+    registry.add(Session(num=1, name='首句', cwd=str(tmp_path)))
+    for num, flags in enumerate([dict(last_title='已完成'), dict(from_desktop=True), dict(renamed=True)], 2):
+        registry.add(Session(num=num, name='保留原名', cwd=str(tmp_path), **flags))
+
+    async def title(*args):
+        assert Registry(path).get(1).titled
+        return result
+
+    mock = AsyncMock(side_effect=title)
+    monkeypatch.setattr(naming, 'short_title', mock)
+
+    async def run():
+        runner = Runner(Registry(path), AsyncMock())
+        runner.auto_title = True
+        runner._run = AsyncMock()
+        runner.refresh_gpt_usage = AsyncMock()
+        for num in (1, 1, 2, 3, 4):
+            runner.submit(runner.registry.get(num), Job('首句', via='web'))
+            await runner.workers[num]
+        await asyncio.gather(*runner.tasks)
+
+    asyncio.run(run())
+    asyncio.run(run())
+    mock.assert_awaited_once()
+    saved = Registry(path)
+    assert saved.get(1).name == (result or '首句')
+    assert all(saved.get(n).name == '保留原名' for n in (2, 3, 4))

@@ -29,6 +29,7 @@ SHARE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,32}$")
 ASSET_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]+\.(?:jpg|jpeg|png|webp|gif)$")
 REMOTE_SHARES_DIR = "/var/www/anzhuo-shares"
 _MEMORY_PREFIX_RE = re.compile(r"^【远窗个人记忆参考】[\s\S]*?用户本轮原话：\s*", re.M)
+_TURN_IMAGE_LINK_RE = re.compile(r"!\[([^\]\n]*)\]\(/[^)\s]*?/t/\d+-\d+/img/\d+\)")
 _LOCAL_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\((?:file://[^)]+|/(?:Users|private|tmp|var|Volumes|opt)/[^)\s]+)\)", re.I)
 _LOCAL_RAW_PATH_RE = re.compile(r"(?:file://(?:localhost)?)?/(?:Users|private|tmp|var|Volumes|opt)/[^\s`'\"<>)\]]+", re.I)
 
@@ -53,6 +54,7 @@ def _sanitize_text(text: str, *, is_user: bool = False) -> str:
         s = _MEMORY_PREFIX_RE.sub("", s)
     else:
         s = strip_handoff(s)
+        s = _TURN_IMAGE_LINK_RE.sub(r"**\1**", s)
     s = _LOCAL_MD_LINK_RE.sub(r"**\1**", s)
     s = _LOCAL_RAW_PATH_RE.sub(lambda m: Path(m.group(0).split("#", 1)[0]).name or "文件", s)
     return s.strip()
@@ -246,13 +248,19 @@ details.code summary .cpy{{position:static;flex:none}}
 .md .callout-hd{{font-size:13px;font-weight:600;margin-bottom:4px;color:var(--acc)}}
 .md .callout-warning .callout-hd{{color:var(--amber)}}
 .md .callout-caution .callout-hd{{color:var(--red)}}
-.md .math-block{{margin:1.1em 0;overflow-x:auto;text-align:center}}
+.md .math-block{{margin:1.05em 0;padding:.45em 6px;overflow-x:auto;overflow-y:hidden;text-align:center;max-width:100%;-webkit-overflow-scrolling:touch}}
+.md .math-block .katex-display{{margin:0;overflow-x:auto;overflow-y:hidden}}
+.md .math-block .katex{{font-size:1.14em;color:var(--ink)}}
+.md .math-inline .katex{{font-size:1.03em;color:var(--ink)}}
 .md .mermaid-box{{margin:.4em 0 1.1em;border-radius:16px;border:1px solid var(--card-border);overflow:hidden}}
 .md .mermaid-bar{{display:flex;justify-content:space-between;align-items:center;padding:8px 14px;background:var(--table-head);border-bottom:1px solid var(--card-border);font-size:12.5px;color:var(--mute)}}
 .md .mermaid-stage{{padding:16px;overflow-x:auto;text-align:center}}
 footer.foot{{margin-top:44px;padding-top:18px;border-top:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px;font-size:13px;color:var(--faint)}}
 .lb{{position:fixed;inset:0;z-index:50;background:rgba(0,0,0,.84);display:grid;place-items:center;padding:20px;cursor:zoom-out}}
-.lb img{{max-width:100%;max-height:100%;border-radius:12px;box-shadow:0 16px 48px rgba(0,0,0,.5)}}
+.lb img{{max-width:100%;max-height:calc(100dvh - 136px - env(safe-area-inset-top));border-radius:12px;box-shadow:0 16px 48px rgba(0,0,0,.5);-webkit-touch-callout:default}}
+.lb a,.lb button{{position:absolute;top:calc(10px + env(safe-area-inset-top));height:44px;min-width:44px;border:0;border-radius:24px;display:grid;place-items:center;cursor:pointer}}
+.lb a{{right:14px;padding:0 18px;background:#fff;color:#1c1c1e;font-size:14px;text-decoration:none}}
+.lb button{{left:14px;background:#333;color:#fff;font-size:24px}}
 .toast{{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);background:#161b22;color:#fff;padding:8px 16px;border-radius:999px;font-size:13.5px;z-index:60;box-shadow:0 8px 24px rgba(0,0,0,.22)}}
 @media (prefers-color-scheme:dark){{.toast{{background:#f3f4f6;color:#111318}}}}
 </style>
@@ -288,6 +296,7 @@ footer.foot{{margin-top:44px;padding-top:18px;border-top:1px solid var(--line);d
       const slots = [], stash = h => '\\u0000S' + (slots.push(h) - 1) + '\\u0000';
       let s = t.replace(/`([^`\\n]+)`/g, (_, c) => stash('<code>' + c + '</code>'));
       s = s.replace(/\\\\\\((.+?)\\\\\\)/g, (m, e) => e.trim() ? stash('<span class="math-inline" data-tex="' + e.trim() + '">' + e.trim() + '</span>') : m);
+      s = s.replace(/\\$\\$([^\\n]+?)\\$\\$/g, (m, e) => e.trim() ? stash('<span class="math-inline" data-tex="' + e.trim() + '">' + e.trim() + '</span>') : m);
       s = s.replace(/(^|[^\\\\$])\\$([^\\s$](?:[^$\\n]*?[^\\s$])?)\\$(?!\\d)/g, (m, pre, e) => {{
         if (/^\\d+(?:[.,]\\d+)?$/.test(e) || (e.includes(' ') && !/[\\\\^_{{}}=+\\-*/<>()a-zA-Z]/.test(e))) return m;
         return pre + stash('<span class="math-inline" data-tex="' + e + '">' + e + '</span>');
@@ -346,8 +355,8 @@ footer.foot{{margin-top:44px;padding-top:18px;border-top:1px solid var(--line);d
       if (math) {{ if (mathEnd.test(l)) {{ const b = l.replace(mathEnd, '').trim(); if (b) math.push(b); pushMath(math); math = null; mathEnd = null; }} else math.push(l); continue; }}
       const f = l.match(/^\\s*```([a-zA-Z0-9_+-]*)/); if (f) {{ endAll(); code = []; codeLang = (f[1] || '').toLowerCase(); continue; }}
       const m1 = l.match(/^\\s*\\$\\$(.+)\\$\\$\\s*$/) || l.match(/^\\s*\\\\\\[(.+)\\\\\\]\\s*$/); if (m1) {{ endAll(); pushMath([m1[1]]); continue; }}
-      if (/^\\s*\\$\\$\\s*$/.test(l)) {{ endAll(); math = []; mathEnd = /\\$\\$\\s*$/; continue; }}
-      if (/^\\s*\\\\\\[\\s*$/.test(l)) {{ endAll(); math = []; mathEnd = /\\\\\\]\\s*$/; continue; }}
+      const mOpen = l.match(/^\\s*(\\$\\$|\\\\\\[)(.*)$/);
+      if (mOpen) {{ endAll(); math = mOpen[2].trim() ? [mOpen[2].trim()] : []; mathEnd = mOpen[1] === '$$' ? /\\$\\$\\s*$/ : /\\\\\\]\\s*$/; continue; }}
       if (/^\\s*\\|.*\\|\\s*$/.test(l)) {{ endPara(); endList(); endQuote(); tbl.push(l.trim()); continue; }}
       endTbl();
       if (!l.trim()) {{ endPara(); endQuote(); continue; }}
@@ -395,18 +404,26 @@ footer.foot{{margin-top:44px;padding-top:18px;border-top:1px solid var(--line);d
     const img = e.target.closest('.imgs img');
     if (img) {{
       const lb = document.createElement('div'); lb.className = 'lb';
-      lb.innerHTML = '<img src="' + esc(img.src) + '" alt="">';
-      lb.onclick = () => lb.remove();
+      lb.innerHTML = '<button aria-label="关闭">×</button><a download>保存</a><img src="' + esc(img.src) + '" alt="">';
+      lb.querySelector('a').href = img.src;
+      lb.onclick = event => {{ if (!event.target.closest('a')) lb.remove(); }};
       document.body.appendChild(lb);
     }}
   }});
   if (root.querySelector('.math-inline, .math-block')) {{
-    const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css'; document.head.appendChild(l);
-    const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js';
-    s.onload = () => root.querySelectorAll('.math-inline, .math-block').forEach(el => {{
-      try {{ window.katex.render(el.dataset.tex || el.textContent, el, {{displayMode: el.classList.contains('math-block'), throwOnError: false}}); }} catch (_) {{}}
+    const basePx = location.pathname.replace(/\\/s\\/[^/]+\\/?$/, '');
+    const localBase = basePx + '/_x/vendor/katex/';
+    const cdnBase = 'https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/';
+    const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = localBase + 'katex.min.css'; document.head.appendChild(l);
+    const renderAll = () => root.querySelectorAll('.math-inline, .math-block').forEach(el => {{
+      try {{ window.katex.render(el.dataset.tex || el.textContent, el, {{displayMode: el.classList.contains('math-block'), throwOnError: false, strict: 'ignore', trust: false}}); }} catch (_) {{}}
     }});
-    document.head.appendChild(s);
+    const loadJs = (src, onFail) => {{
+      const s = document.createElement('script'); s.src = src; s.onload = renderAll;
+      if (onFail) s.onerror = () => {{ s.remove(); onFail(); }};
+      document.head.appendChild(s);
+    }};
+    loadJs(localBase + 'katex.min.js', () => {{ l.href = cdnBase + 'katex.min.css'; loadJs(cdnBase + 'katex.min.js'); }});
   }}
   if (root.querySelector('.mermaid-box')) {{
     const s = document.createElement('script'); s.src = 'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js';

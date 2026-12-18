@@ -119,6 +119,13 @@ class Api:
     def save(self) -> None:
         self._b.registry.save()
 
+    @property
+    def data_dir(self):
+        return self._b.data_dir
+
+    async def notify_admin(self, title, body):
+        return await self._b.web.notify("admin", title, body, review=True)
+
     def stored(self) -> dict:
         """sessions.json 里原样存着的对话（编号 → 字段，含核心已经不认的老字段）：扩展迁移自己的老数据用。"""
         import json

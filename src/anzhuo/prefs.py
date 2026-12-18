@@ -53,7 +53,7 @@ def _models() -> tuple:
 
 
 def _efforts() -> tuple:
-    return (("", "跟引擎默认"), ("low", "低"), ("medium", "中"), ("high", "高"), ("xhigh", "很高"), ("max", "最高"))
+    return (("", "跟引擎默认"), ("low", "低"), ("medium", "中"), ("high", "高"), ("xhigh", "很高"), ("max", "最高"), ("ultra", "极限"), ("persistent", "持续"))
 
 
 def _short(limit: int):

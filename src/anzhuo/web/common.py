@@ -75,7 +75,7 @@ def display_model(model_id: str) -> str:
         label = model_name(mid)
         return "Claude " + label if label != mid else mid
     if mid.lower().startswith("gemini-"):
-        clean = re.sub(r"-(?:low|medium|high|xhigh|max)$", "", mid, flags=re.I)
+        clean = re.sub(r"-(?:low|medium|high|xhigh|max|ultra|persistent)$", "", mid, flags=re.I)
         return "Gemini " + clean[7:].replace("-", " ").title()
     if mid.lower().startswith("gpt-"):
         return "GPT-" + mid[4:].replace("-", " ").title()
@@ -98,14 +98,17 @@ def engine_model_choices(engine_key: str, *, include_fallback: bool = False) -> 
     return []
 
 
-def model_options() -> list[list[str]]:
-    return [
+def model_options(claude_enabled: bool = True) -> list[list[str]]:
+    claude = [[key, display_model(mid)] for key, mid in MODELS.items()] if claude_enabled else []
+    return claude + [
         [e.key, (display_model(engines.CODEX.DEFAULT_MODEL) or e.label) if e is engines.CODEX else e.label]
         for e in engines.known() if e is not engines.LUNA and e.pick_model == "own" and (e is engines.CODEX or e.available())]
 
 def _md(text: str) -> str:
     """回复里的 Markdown 粗略转成 HTML：转义后只处理加粗、行内代码和链接，其余保留换行。"""
     t = html.escape(text)
+    t = re.sub(r"!?\[([^\]]*)\]\(&lt;(?:file://|sandbox:/|~?/|[a-z]:[\\/]).*?&gt;\)",
+               r"<b>\1</b>", t, flags=re.I)
     t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
     t = re.sub(r"`([^`\n]+)`", r"<code>\1</code>", t)
     t = re.sub(

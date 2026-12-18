@@ -22,7 +22,7 @@ function openAdmin(tab, fromPop) {
   $('#back').onclick = () => openDrawer();
   updateDrawerBadge();
   $('#admTabs').onclick = e => { const b = e.target.closest('button'); if (!b || b.dataset.t === admTab) return; admTab = b.dataset.t; history.replaceState({a: admTab}, '', '#admin'); drawAdmin(); };
-  if (single && !wasIn) syncSideSelection(null); else renderSide();
+  syncSideSelection(null);
   drawAdmin(); loadAdmin();
 }
 async function loadAdmin() {
@@ -71,9 +71,9 @@ function aqRow(name, pct, reset) {
   return `<div class="aq-row ${cls}"><div class="aq-top"><span>${esc(name)}</span><b class="num">${pct == null ? '—' : Math.round(pct) + '%'}</b></div>
     <div class="qb"><i style="width:${Math.max(pct ? 2 : 0, Math.min(100, pct || 0))}%"></i></div>${reset ? `<div class="qr">${esc(reset)}</div>` : ''}</div>`;
 }
-function quotaPlate(title, ls) {
-  const order = ['5 小时', '本周', '本周 Fable'], rows = order.map(n => ls.find(l => l.name === n)).filter(Boolean);
-  return `<div class="plate aq"><h3>${esc(title)}</h3>${rows.length ? rows.map(l => aqRow(l.name, l.pct, [quotaReset(l).relative, quotaPace(l)?.text].filter(Boolean).join(' · '))).join('')
+function quotaPlate(title, ls, note = '') {
+  const rows = orderLimits(ls);
+  return `<div class="plate aq"><h3>${esc(title)}</h3>${note ? `<div class="qr">${esc(note)}</div>` : ''}${rows.length ? rows.map(l => aqRow(l.name, l.pct, [quotaReset(l).relative, quotaPace(l)?.text].filter(Boolean).join(' · '))).join('')
     : `<div class="aq-row">${aqRow('本周', null, '')}</div>`}</div>`;
 }
 // 金额只在后台用来换算：× 每美元约合周额度的百分比 = 占主账号周额度的 %；还没校准出比例时返回 null
@@ -94,7 +94,8 @@ function drawUsage(col, d) {
   const facts = [wk(u, u.total_cost) ? `估算周额度 ${wk(u, u.total_cost)}` : '', `${turns} 轮`, gptToks ? `Codex ${tokn(gptToks)}` : ''].filter(Boolean);
   const convs = u.conversations, shown = admAllConvs ? convs : convs.slice(0, 8);
   const geminiPlate = (d.limits_gemini?.length || d.gemini_available) ? quotaPlate('Gemini', d.limits_gemini || []) : '';
-  col.innerHTML = `<div class="adm-h"><span>额度</span></div><div class="aq-grid">${quotaPlate('Codex', d.limits_gpt) + geminiPlate + others}</div>
+  const claudePlate = d.claude_enabled === false ? '' : quotaPlate('Claude', d.limits || [], claudeQuotaNote(d.claude_checked_at, d.claude_check_failed));
+  col.innerHTML = `<div class="adm-h"><span>额度</span></div><div class="aq-grid">${quotaPlate('Codex', d.limits_gpt) + geminiPlate + claudePlate + others}</div>
     <div class="adm-h"><span>消耗</span><div class="adm-tabs" id="admDays">${['week', 7, 14, 30, 90].map(n => `<button data-d="${n}" class="${n === admDays ? 'on' : ''}">${n === 'week' ? '本周' : n + ' 天'}</button>`).join('')}</div></div>
     ${d.period === 'week' && !d.week_available ? '<div class="ac-empty">本周数据暂不可用</div>' : ''}
     <div class="plate"><div class="au-big"><b class="num">${tokn(toks)}</b><span>tokens · ${facts.join(' · ')}</span></div>${legend}

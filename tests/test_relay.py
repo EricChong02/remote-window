@@ -73,17 +73,17 @@ def test_handoff_from_records():
 def test_targets(tmp_path, engines_ok):
     b = Bridge(_cfg(tmp_path), FakeDT(), data_dir=tmp_path / "data")
     g = _old(b, tmp_path)
-    assert [t["to"] for t in b.relays.targets(g)] == ["gemini"]
+    assert [t["to"] for t in b.relays.targets(g)] == ["gemini", "sonnet", "opus", "fable"]
     g.limit_until = time.time() + 3600                                    # GPT 撞线：同一家换了也接不上
-    assert [t["to"] for t in b.relays.targets(g)] == ["gemini"]
+    assert [t["to"] for t in b.relays.targets(g)] == ["gemini", "sonnet", "opus", "fable"]
     b.quota_levels["gemini"] = "撞线"
-    assert b.relays.targets(g) == [] and "换不了" in b.relays.refuse(g, "gemini") and "同一家" in b.relays.refuse(g)
+    assert [t["to"] for t in b.relays.targets(g)] == ["sonnet", "opus", "fable"] and "换不了" in b.relays.refuse(g, "gemini") and "同一家" in b.relays.refuse(g)
     b.quota_levels["gemini"] = "充足"
     gem = _old(b, tmp_path, num=7, engine="gemini", codex_id=None, acp_id="x", model=None)
-    assert [t["to"] for t in b.relays.targets(gem)] == ["gpt"]
+    assert [t["to"] for t in b.relays.targets(gem)] == ["gpt", "sonnet", "opus", "fable"]
     old_c = _old(b, tmp_path, num=8, engine="claude", codex_id=None, claude_id="old", model=MODELS["opus"])
-    assert [t["to"] for t in b.relays.targets(old_c)] == ["gpt", "gemini"]
-    assert "卸载" in b.relays.refuse(old_c)
+    assert [t["to"] for t in b.relays.targets(old_c)] == ["gpt", "gemini", "sonnet", "opus", "fable"]
+    assert "归档" in b.relays.refuse(old_c)
     assert b.relays.targets(_old(b, tmp_path, num=9, root=str(tmp_path))) == []
 
 
@@ -152,7 +152,7 @@ def test_limit_only_schedules_resume(engines_ok, tmp_path, monkeypatch):
         await b.quota.hit_limit(s, until)
         await asyncio.sleep(0)
         assert s.limit_until == until and s.auto_resume and not s.relay_to
-        assert b.quota_levels["codex"] == "撞线"
+        assert b.quota_levels["gpt"] == "撞线"
         resume.assert_awaited_once_with(s.num, until)
         relay_start.assert_not_awaited()
     asyncio.run(go())

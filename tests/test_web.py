@@ -52,11 +52,10 @@ def test_login_pages(tmp_path):
             bad = await c.post("/_x/login", data={"username": "18000000000", "password": "错", "next": "/x"},
                                allow_redirects=False)
             assert bad.status == 401
-            r = await c.post("/_x/login", data={"username": "18000000000", "password": "pw-ok", "next": f"/_x/t/{tid}"},
+            r = await c.post("/_x/login", data={"username": "18000000000", "password": "pw-ok", "next": "/_x/history"},
                              allow_redirects=False)
-            assert r.status == 302 and r.headers["Location"] == f"/_x/t/{tid}"
-            page = await (await c.get(f"/_x/t/{tid}")).text()
-            assert "改&lt;封面&gt;" in page and "<b>做了什么</b>" in page and "pytest -q" in page
+            assert r.status == 302 and r.headers["Location"] == "/_x/history"
+            assert (await c.get(f"/_x/t/{tid}")).status == 404                  # 独立过程页已移除
             assert (await c.get(f"/_x/t/{tid}/img/0")).status == 200
             assert (await c.get(f"/_x/t/{tid}/img/5")).status == 404
             assert (await c.get("/", allow_redirects=False)).headers["Location"] == "/_x/"
@@ -279,10 +278,10 @@ def test_chat_api(tmp_path, monkeypatch):
             await c.post("/_x/api/send", json={"text": "查天气", "folder": "scratch", "model": "gpt"})
             assert b.new_model == ("gpt", None)                       # 用 Codex（GPT）新开
             b.registry.save = lambda: None
-            assert (await (await c.post("/_x/api/settings/7", json={"engine_model": "gpt-6.2-astra", "effort": "xhigh"})).json())["ok"]
-            assert (b.registry.sessions[7].model, b.registry.sessions[7].effort) == ("gpt-6.2-astra", "xhigh")
+            assert (await (await c.post("/_x/api/settings/7", json={"engine_model": "gpt-6.3-astra", "effort": "xhigh"})).json())["ok"]
+            assert (b.registry.sessions[7].model, b.registry.sessions[7].effort) == ("gpt-6.3-astra", "xhigh")
             u = (await (await c.get("/_x/api/thread/7")).json())["usage"]
-            assert (u["mkey"], u["emodel"], u["ekey"]) == ("gpt", "gpt-6.2-astra", "xhigh")
+            assert (u["mkey"], u["emodel"], u["ekey"]) == ("gpt", "gpt-6.3-astra", "xhigh")
             # 手机通知：后台脚本不登录也能取；订阅要像样（https 地址 + keys）才收
             assert "showNotification" in await (await c.get("/_x/sw.js")).text()
             sub = {"endpoint": "https://web.push.apple.com/abc", "keys": {"p256dh": "x", "auth": "y"}}
@@ -344,7 +343,7 @@ def test_files_delivered_and_uploaded(tmp_path):
             assert "attachment" in r.headers["Content-Disposition"]
             r = await c.get(f"/dl/{tid}/0", headers={"Range": "bytes=0-3"})
             assert r.status == 206 and await r.read() == b"%PDF"
-            assert "研究生毕业证.pdf" in await (await c.get(f"/_x/t/{tid}")).text()
+            assert (await c.get(f"/_x/t/{tid}")).status == 404
             r = await c.get(f"/dl/{tid}/0")   # 网页里的下载地址在 /_x 外（主屏幕打开的案头能返回）
             assert r.status == 200 and await r.read() == b"%PDF-1.4 fake"
             data = "data:application/pdf;base64," + b64.b64encode(b"hello").decode()
@@ -382,6 +381,58 @@ def test_files_delivered_and_uploaded(tmp_path):
             response = await c.post("/_x/api/send", data=form)
             assert response.status == 400 and len(sent) == calls
             assert set((tmp_path / "inbox" / "web").iterdir()) == before
+        finally:
+            await c.close()
+
+    asyncio.run(go())
+
+
+def test_sandbox_images_use_only_the_turns_archived_attachments(tmp_path):
+    from anzhuo.engines.base import handoff
+
+    async def go():
+        w = Web("http://x.example", 0, tmp_path, user="u", pw_hash=hash_password("p", iters=1000))
+        src = tmp_path / "课前十分钟 (预览)"
+        src.mkdir()
+        desktop, portrait = src / "桌面.png", src / "竖屏.png"
+        for image in (desktop, portrait):
+            image.write_bytes(image.name.encode())
+        reply = (
+            f"## 电脑端\n\n![电脑端](sandbox:{desktop})\n\n"
+            f"## iPad\n\n![iPad](sandbox:{portrait.as_uri()[7:]})\n\n"
+            f"![缺图](sandbox:{src}/缺图.png)"
+        )
+        # 历史记录已经通过「交给你」归档过截图，正文仍是 Astra 的原始写法。
+        turn = Turn(started=time.time() - 60, ended=time.time(), final_text=reply,
+                    images=[str(desktop), str(portrait)])
+        tid = w.save_turn("#7 预览", turn, str(src), "完成")
+        rec = w._records(7)[0]
+        assert rec["final_text"] == (
+            f"## 电脑端\n\n![电脑端](/_x/t/{tid}/img/0)\n\n"
+            f"## iPad\n\n![iPad](/_x/t/{tid}/img/1)\n\n"
+            "**缺图**（图片不可用）"
+        )
+        # 新回复只写 Markdown 图片时，也走同一个附件归档流程。
+        text, images, files = handoff(reply, str(src))
+        assert text == reply and images == [str(desktop), str(portrait)] and files == []
+        assert handoff(f"![预览](sandbox:{desktop})\n交给你：{desktop}", str(src))[1] == [str(desktop)]
+        assert handoff(f"`![示例](sandbox:{desktop})`", str(src))[1] == []
+        assert handoff(f"```md\n![示例](sandbox:{desktop})\n```", str(src))[1] == []
+
+        c = TestClient(TestServer(w.app()))
+        await c.start_server()
+        try:
+            assert (await c.get(rec["images"][0], allow_redirects=False)).status != 200
+            await c.post("/_x/login", data={"username": "u", "password": "p"})
+            desktop.unlink()
+            for url, image in zip(rec["images"], (desktop, portrait)):
+                response = await c.get(url)
+                assert response.status == 200 and await response.read() == image.name.encode()
+            # 附件过期后，即使 Mac 上还有原件，也不会重新暴露出来。
+            turn.ended -= 31 * 86400
+            w.save_turn("#7 预览", turn, str(src), "完成")
+            rec = w._records(7)[0]
+            assert not rec["images"] and rec["final_text"].count("（图片不可用）") == 3
         finally:
             await c.close()
 
@@ -521,8 +572,7 @@ def test_model_names_follow_configuration(tmp_path, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(tmp_path))
     (tmp_path / "config.toml").write_text('model = "gpt-6.1-sol"\n')
     opts = dict(model_options())
-    assert "sonnet" not in opts and "opus" not in opts and "haiku" not in opts
-    assert list(opts)[0] == "gpt"
+    assert set(("sonnet", "opus", "fable", "gpt")) <= opts.keys() and "haiku" not in opts
     assert "gpt-6-luna" not in opts
     assert opts["gpt"] == "GPT-6.2 Sol"  # 远窗默认独立于桌面 Codex 配置
     assert display_model("GPT（gpt-6.1-sol）") == "GPT-6.1 Sol"
@@ -1216,7 +1266,7 @@ def test_search_index_incremental(tmp_path):
     assert SearchIndex(tmp_path / "search.db").keys() == {}          # 库坏了自动重建
 
 
-def test_search_jumps_to_old_relay_message(tmp_path):
+def test_search_jumps_to_old_relay_message(tmp_path, monkeypatch):
     from types import SimpleNamespace as NS
     from anzhuo.sessions import Registry, Session
 
@@ -1251,6 +1301,21 @@ def test_search_jumps_to_old_relay_message(tmp_path):
             assert redirect["redirect"] == 2
             data = await (await c.get("/_x/api/thread/2")).json()
             assert all("第 0 条回复" not in it["text"] for it in data["items"])
+            full = await (await c.get("/_x/api/thread/2?full=1")).json()
+            assert any(it["text"] == "第 0 条消息" for it in full["items"])
+            from anzhuo import chapters
+
+            async def outline(cfg, chain, items):
+                assert [s.num for s in chain] == [1, 2]
+                assert len([it for it in items if it["who"] == "you"]) == 153
+                return [[1, "开始整理"], [80, "继续修订"]]
+
+            w.bridge.cfg = NS()
+            monkeypatch.setattr(chapters, "outline", outline)
+            grouped = await (await c.post("/_x/api/chapters/2?full=1", json={})).json()
+            assert grouped["rows"][1] == [80, "继续修订"]
+            assert (await c.post("/_x/api/chapters/3", json={})).status == 404
+
             data = await (await c.get("/_x/api/thread/2", params={"source": 1, "target": target})).json()
             hits = [it for it in data["items"] if it.get("search_hit")]
             assert len(hits) == 1 and hits[0]["text"] == "第 0 条回复，蓝鲸" and hits[0]["historical"]
@@ -1287,7 +1352,7 @@ def test_gemini_and_codex_model_picker_api(tmp_path, monkeypatch):
     monkeypatch.setattr(acp, "MODELS_SEEN", {
         "gemini": {"models": ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"], "current": "gemini-4-neon"},
     })
-    monkeypatch.setattr(codex, "MODELS_SEEN", {"gpt-6.2-sol": "GPT-6.2 Sol", "gpt-6.2-astra": "GPT-6.2 Astra"})
+    monkeypatch.setattr(codex, "MODELS_SEEN", {"gpt-6.2-sol": "GPT-6.2 Sol", "gpt-6.3-astra": "GPT-6.3 Astra"})
 
     gs = Session(num=8, name="Gemini 测试", cwd=str(tmp_path), engine="gemini", model="gemini-4-hydrogen", effort="high")
     sessions = {8: gs}
@@ -1316,8 +1381,8 @@ def test_gemini_and_codex_model_picker_api(tmp_path, monkeypatch):
         try:
             await c.post("/_x/login", data={"username": "u", "password": "p"})
             d = await (await c.get("/_x/api/sessions")).json()
-            assert [m[0] for m in d["models"]] == ["gpt", "gemini"]
-            assert d["codex_models"] == [["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.2-astra", "GPT-6.2 Astra"]]
+            assert [m[0] for m in d["models"]] == ["sonnet", "opus", "fable", "gpt", "gemini"]
+            assert d["codex_models"] == [["gpt-6.2-sol", "GPT-6.2 Sol"], ["gpt-6.3-astra", "GPT-6.3 Astra"]]
             assert d["gemini_models"] == [
                 ["gemini-4-hydrogen", "Gemini 4 Hydrogen"],
                 ["gemini-4-neon", "Gemini 4 Neon"],
@@ -1400,7 +1465,114 @@ let hasGpt = true, hasGemini = false, me = {role: 'admin'}, sel = 1, usageOpen =
 const document = {addEventListener() {}, querySelectorAll() { return []; }};
 """ + quota_js + """
 const groups = quotaGroups();
-assert.deepEqual(groups.map(([who]) => who), ['Codex', 'Gemini']);
-assert.deepEqual(groups[1][1].map(x => x.name), ['5 小时', '本周']);
+assert.deepEqual(groups.map(([who]) => who), ['Claude', 'Codex', 'Gemini']);
+assert.deepEqual(groups[2][1].map(x => x.name), ['5 小时', '本周']);
+const tierLimits = [{name:'本周',pct:24}, {name:'本周 Fable',pct:100}, {name:'5 小时',pct:95,reset_at:1}];
+assert.deepEqual(modelLimits(tierLimits, 'opus').map(x=>x.pct), [24]);
+assert.deepEqual(modelLimits(tierLimits, 'sonnet').map(x=>x.pct), [24]);
+assert.deepEqual(modelLimits(tierLimits, 'fable').map(x=>x.pct), [24,100]);
 """
     subprocess.run(["node", "-e", program], check=True, capture_output=True, text=True)
+
+
+def test_local_angle_links_are_archived_and_previewed_in_place(tmp_path):
+    from anzhuo.engines.base import handoff
+    from anzhuo.web.common import _md
+    from anzhuo.webui import app_html
+
+    root = tmp_path / "校园 (03)"
+    root.mkdir()
+    pic, detail, video, page, package, code = [
+        root / name for name in ("试镜.jpg", "窗边.png", "放学 后.mp4", "片场.html", "作品.zip", "示例.png")
+    ]
+    for path in (pic, detail, video, page, package, code):
+        path.write_bytes(b"data")
+    reply = (
+        f"**[打开片场](<{page}>)**\n![试镜](<{pic}>)\n"
+        f"[观看](<{video.as_uri()}>)\n[窗边](<{detail}>)\n"
+        f"[下载](<{package}>)\n[官网](https://example.com/a.html)"
+    )
+    text, images, files = handoff(reply, str(root))
+    assert images == [str(pic), str(detail)]
+    assert files == [str(page), str(video), str(package)]
+    assert handoff(f"`![图](<{code}>)`\n~~~md\n[图](<{code}>)\n~~~", str(root))[1] == []
+    assert handoff(f"![图]({pic})\n[网页]({page})", str(root))[1:] == ([str(pic)], [str(page)])
+    assert str(root) not in _md(reply)
+    assert app_html().count("</script>") == 1
+
+    async def go():
+        w = Web("http://x.example", 0, tmp_path, user="u", pw_hash=hash_password("p", iters=1000))
+        turn = Turn(started=time.time() - 10, ended=time.time(), final_text=text, images=images, files=files)
+        tid = w.save_turn("#7 校园", turn, str(root), "完成")
+        rec = w._records(7)[0]
+        rendered = rec["final_text"]
+        assert str(root) not in rendered and "https://example.com/a.html" in rendered
+        assert f"![试镜](/_x/t/{tid}/img/0)" in rendered and f"![窗边](/_x/t/{tid}/img/1)" in rendered
+        assert list(rec["image_names"].values()) == [pic.name, detail.name]
+        for i, label in enumerate(("打开片场", "观看", "下载")):
+            assert f"[{label}](/dl/{tid}/{i})" in rendered
+        turn.ended -= 31 * 86400
+        w.save_turn("#7 校园", turn, str(root), "完成")
+        expired = w._records(7)[0]["final_text"]
+        assert str(root) not in expired and expired.count("不可用") == 5
+
+    asyncio.run(go())
+
+
+def test_activity_stream_without_thread_reload():
+    import json
+    from types import SimpleNamespace as NS
+
+    async def go():
+        turn = Turn(started=time.time() - 800, last_at=time.time() - 200, request="private")
+        turns = {1: turn}
+        server = NS(bridge=NS(registry=NS(mine=lambda n, owner: n == 1), runner=NS(turns=turns)),
+                    _sig_sessions=lambda owner: "", _sig_thread=lambda n: "")
+        app = web.Application()
+
+        async def events(request):
+            return await Web._api_events(server, request)
+
+        app.router.add_get("/events", events)
+        async with TestClient(TestServer(app)) as client:
+            response = await client.get("/events?num=1")
+
+            async def read_activity():
+                while True:
+                    line = await asyncio.wait_for(response.content.readline(), 2)
+                    assert line and line != b"event: t\n"
+                    if line == b"event: activity\n":
+                        return json.loads((await response.content.readline()).removeprefix(b"data: "))
+
+            first = await read_activity()
+            assert set(first) == {"idle", "confirm"} and first["idle"] >= 200
+            turn.confirm = {"cmd": "private"}
+            turn.last_at = time.time()
+            waiting = await read_activity()
+            assert waiting["idle"] < 5 and waiting["confirm"]
+            turns.clear()
+            assert await read_activity() == {"idle": None, "confirm": False}
+            response.close()
+
+    asyncio.run(go())
+
+
+def test_vendor_katex_route_and_prefix(tmp_path):
+    """本地 KaTeX 资源免登录可读（供主界面与分享页共用），并拦截越权路径与支持子路径前缀。"""
+    from anzhuo.webui import app_html
+    assert "/rw/_x/vendor/katex/katex.min.js" in app_html(prefix="/rw")
+    assert "/rw/_x/vendor/katex/katex.min.css" in app_html(prefix="/rw")
+
+    async def go():
+        w = Web("http://x.example", 0, tmp_path / "data", user="u", pw_hash=hash_password("p", iters=1000))
+        async with TestClient(TestServer(w.app())) as c:
+            r_js = await c.get("/_x/vendor/katex/katex.min.js")
+            assert r_js.status == 200 and "javascript" in r_js.headers["Content-Type"]
+            r_css = await c.get("/_x/vendor/katex/katex.min.css")
+            assert r_css.status == 200 and "text/css" in r_css.headers["Content-Type"]
+            r_font = await c.get("/_x/vendor/katex/fonts/KaTeX_Main-Regular.woff2")
+            assert r_font.status == 200 and r_font.headers["Content-Type"] == "font/woff2"
+            assert (await c.get("/_x/vendor/katex/not-exist.js")).status == 404
+            assert (await c.get("/_x/vendor/katex/katex.min.txt")).status == 404
+
+    asyncio.run(go())

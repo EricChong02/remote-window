@@ -412,7 +412,7 @@ def test_gemini_file_uri_handoff_and_markdown(tmp_path):
     assert "<b>说明</b>" in rendered and '<a href="https://example.com">官网</a>' in rendered
 
     core_js = (Path(__file__).resolve().parents[1] / "src/anzhuo/static/app/core.js").read_text()
-    fn = core_js[core_js.index("function md(src)"):]
+    fn = core_js[core_js.index("function md("):]
     program = (
         "const esc = s => String(s ?? '').replace(/[&<>\"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));\n"
         + fn

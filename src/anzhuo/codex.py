@@ -6,6 +6,8 @@ import asyncio
 import json
 import logging
 import os
+import re
+import subprocess
 import tomllib
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -13,15 +15,38 @@ from typing import Awaitable, Callable
 log = logging.getLogger(__name__)
 
 CODEX = Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")
+_VER_CACHE: dict[tuple[str, int], tuple[tuple[int, ...], int, tuple[int | str, ...]]] = {}
+
+
+def _codex_version_key(exe: Path) -> tuple[tuple[int, ...], int, tuple[int | str, ...]]:
+    """解析 `codex --version` 用于比较新旧：正式版高于同号预发布版（如 0.177.3 > 0.177.0-alpha.2.1）。"""
+    try:
+        key = (str(exe), exe.stat().st_mtime_ns)
+    except OSError:
+        return ((0,), 0, ())
+    if cached := _VER_CACHE.get(key):
+        return cached
+    ver: tuple[tuple[int, ...], int, tuple[int | str, ...]] = ((0,), 0, ())
+    try:
+        out = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=3).stdout
+        if m := re.search(r"(\d+(?:\.\d+)+)(?:-([0-9A-Za-z.-]+))?", out):
+            nums = tuple(int(p) for p in m.group(1).split("."))
+            pre = m.group(2)
+            pre_parts: tuple[int | str, ...] = tuple(int(p) if p.isdigit() else p for p in pre.split(".")) if pre else ()
+            ver = (nums, 0 if pre else 1, pre_parts)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _VER_CACHE[key] = ver
+    return ver
 
 
 def codex_bin() -> Path | None:
-    """找 Codex：macOS 用 ChatGPT 桌面版自带的；别的系统用 PATH 里的 codex（npm 装的 @openai/codex）。
+    """找 Codex：macOS 同时检查 ChatGPT 桌面版自带和本机安装的 codex，优先版本更新的那个；
     Windows 上 npm 只放一个 codex.cmd 外壳，直接起它不行，要找它包里真正的 codex.exe。"""
-    if CODEX.exists():
-        return CODEX
     import shutil
     if os.name == "nt":
+        if CODEX.exists():
+            return CODEX
         for shim in filter(None, (shutil.which("codex.cmd"), shutil.which("codex"))):
             root = Path(shim).parent / "node_modules" / "@openai" / "codex"
             if exe := next(iter(sorted(root.glob("**/vendor/*/bin/codex.exe"))), None):
@@ -30,8 +55,23 @@ def codex_bin() -> Path | None:
                 return exe
         found = shutil.which("codex.exe")
         return Path(found) if found else None
-    found = shutil.which("codex")
-    return Path(found) if found else None
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for p in (CODEX, Path(found) if (found := shutil.which("codex")) else None, Path.home() / ".local" / "bin" / "codex"):
+        if not p or not p.exists():
+            continue
+        try:
+            real = p.resolve()
+        except OSError:
+            real = p
+        if real not in seen:
+            seen.add(real)
+            candidates.append(p)
+    if not candidates:
+        return None
+    if len(candidates) == 1:
+        return candidates[0]
+    return max(candidates, key=_codex_version_key)
 
 
 def configured_model() -> str:
@@ -167,8 +207,37 @@ def home_for(s) -> Path:
     return isolated_home() if not getattr(s, "codex_id", None) or getattr(s, "codex_isolated", False) else main_home()
 
 
-ALLOWED_MODELS = ("gpt-6.2-sol", "gpt-6.2-astra")
+ALLOWED_MODELS = ("gpt-6.2-sol", "gpt-6.3-astra")
 MODELS_SEEN: dict[str, str] = {}   # Codex 能用的型号 → 显示名（启动时问一次 model/list；新的排前面）
+DEFAULT_MODEL_EFFORTS: dict[str, tuple[str, ...]] = {
+    "gpt-6.2-sol": ("low", "medium", "high", "xhigh", "max", "ultra"),
+    "gpt-6.3-astra": ("low", "medium", "high", "xhigh", "max", "ultra", "persistent"),
+}
+MODEL_EFFORTS: dict[str, list[str]] = {}   # Codex 各型号支持的思考深度（从 model/list 动态探测）
+
+
+def supported_efforts(model_id: str | None) -> list[str]:
+    """返回指定 Codex 型号支持的思考深度列表；未探测到时用内置默认。"""
+    mid = (model_id or "").strip().lower()
+    if mid in MODEL_EFFORTS:
+        return list(MODEL_EFFORTS[mid])
+    if mid in DEFAULT_MODEL_EFFORTS:
+        return list(DEFAULT_MODEL_EFFORTS[mid])
+    return ["low", "medium", "high", "xhigh", "max", "ultra"]
+
+
+def clamp_effort(model_id: str | None, effort: str | None) -> str | None:
+    """将思考深度收束到目标 Codex 型号支持的档位（避免把 persistent 传给不支持的型号）。"""
+    if not effort:
+        return effort
+    allowed = supported_efforts(model_id)
+    if effort in allowed:
+        return effort
+    if effort == "persistent":
+        return "ultra" if "ultra" in allowed else "max"
+    if effort == "ultra":
+        return "max" if "max" in allowed else (allowed[-1] if allowed else effort)
+    return effort
 
 
 async def probe_models() -> None:
@@ -178,10 +247,21 @@ async def probe_models() -> None:
         await c.start()
         r = await c.request("model/list", {}, timeout=30)
         items = r.get("data") if isinstance(r, dict) else r
-        by_id = {str(x["id"]): str(x.get("displayName") or x["id"]) for x in items or []
-                 if isinstance(x, dict) and x.get("id") in ALLOWED_MODELS and not x.get("hidden")}
+        by_id = {}
+        efforts_by_id = {}
+        for x in items or []:
+            if not isinstance(x, dict) or x.get("id") not in ALLOWED_MODELS or x.get("hidden"):
+                continue
+            mid = str(x["id"])
+            by_id[mid] = str(x.get("displayName") or mid)
+            effs = [str(e.get("reasoningEffort")) for e in (x.get("supportedReasoningEfforts") or [])
+                    if isinstance(e, dict) and e.get("reasoningEffort")]
+            if effs:
+                efforts_by_id[mid.lower()] = effs
         MODELS_SEEN.clear()
         MODELS_SEEN.update({mid: by_id[mid] for mid in ALLOWED_MODELS if mid in by_id})
+        MODEL_EFFORTS.clear()
+        MODEL_EFFORTS.update(efforts_by_id)
     except Exception:  # noqa: BLE001 - 问不到就只用 Codex 自己配置的
         log.debug("读 Codex 型号失败", exc_info=True)
     finally:
@@ -218,16 +298,31 @@ def limits_from(r: dict) -> dict:
     return out
 
 
+def _desktop_args(enabled: bool) -> list[str]:
+    """仅对本次连接启用 ChatGPT 自带的 Mac 客户端，共享配置仍默认关闭。"""
+    root = CODEX.parents[2] / "cua_node/lib/node_modules/@oai/sky"
+    client = root / ("Codex Computer Use.app/Contents/SharedSupport/"
+                     "SkyComputerUseClient.app/Contents/MacOS/SkyComputerUseClient")
+    if not enabled or not os.access(client, os.X_OK):
+        return []
+    return ["-c", 'plugins."computer-use@openai-bundled".enabled=true',
+            "-c", "mcp_servers.computer-use.enabled=true",
+            "-c", f'mcp_servers.computer-use.command="{client}"',
+            "-c", f'mcp_servers.computer-use.cwd="{root}"',
+            "-c", 'mcp_servers.computer-use.args=["mcp"]']
+
+
 class CodexConn:
     def __init__(self, cwd: str, on_event: Callable[[str, dict], Awaitable[None] | None],
                  on_request: Callable[[str, dict], Awaitable[dict]] | None = None, tools: list[dict] | None = None,
                  *, delegated: bool = False, blocked_prefixes: tuple[str, ...] = (), home: Path | None = None,
-                 turbo: bool = False):
+                 turbo: bool = False, desktop: bool = False):
         self.cwd = cwd
         self.home = home
         self.blocked_prefixes = blocked_prefixes
         self.delegated = delegated
         self.turbo = turbo
+        self.desktop = desktop and not delegated and not blocked_prefixes
         self.tools = tools or []   # 交给 Codex 的自定义工具（dynamicTools，实验接口）；调用时走 item/tool/call 反过来问
         self.on_event = on_event
         self.on_request = on_request  # Codex 反过来问（跑命令要不要批准之类）：返回要回给它的结果
@@ -258,7 +353,7 @@ class CodexConn:
                 home = main_home()
         self.home = home
         self.proc = await asyncio.create_subprocess_exec(
-            str(exe), "app-server", cwd=self.cwd, env={**os.environ, "CODEX_HOME": str(home)}, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            str(exe), "app-server", *_desktop_args(self.desktop), cwd=self.cwd, env={**os.environ, "CODEX_HOME": str(home)}, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, limit=64 * 1024 * 1024)
         self._reader = self._spawn(self._read())
         self._spawn(self._drain())
@@ -286,10 +381,31 @@ class CodexConn:
         while self.proc and self.proc.stderr and (chunk := await self.proc.stderr.read(65536)):
             self._stderr = (self._stderr + chunk)[-20000:]
 
+    @staticmethod
+    async def _iter_lines(stream):
+        if hasattr(stream, "read"):
+            buf = bytearray()
+            # 自行按换行切分，不受 asyncio StreamReader 单行 limit 限制（长对话含多张生图时单条 JSON 可超 64 MiB）
+            while chunk := await stream.read(65536):
+                scan_from = len(buf)
+                buf.extend(chunk)
+                while (nl := buf.find(b"\n", scan_from)) >= 0:
+                    yield bytes(buf[:nl])
+                    del buf[:nl + 1]
+                    scan_from = 0
+            if buf.strip():
+                yield bytes(buf)
+            return
+        async for line in stream:
+            yield line
+
     async def _read(self) -> None:
         assert self.proc and self.proc.stdout
+        read_err = ""
         try:
-            async for line in self.proc.stdout:
+            async for line in self._iter_lines(self.proc.stdout):
+                if not line.strip():
+                    continue
                 try:
                     msg = json.loads(line)
                 except ValueError:
@@ -323,11 +439,17 @@ class CodexConn:
                         log.exception("处理 Codex 事件失败：%s", method)
                 if method in ("turn/completed", "thread/compacted"):
                     self.done.set()
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            log.exception("读取 Codex 输出失败")
+            read_err = f"读取 Codex 输出失败：{e}"
         finally:
             self.done.set()
+            msg = read_err or ("Codex 退出了：" + self.stderr_tail())
             for f in self._wait.values():
                 if not f.done():
-                    f.set_result({"error": {"message": "Codex 退出了：" + self.stderr_tail()}})
+                    f.set_result({"error": {"message": msg}})
 
     async def _answer(self, rid, method: str, params: dict) -> None:
         try:
@@ -341,7 +463,8 @@ class CodexConn:
             await self._send({"jsonrpc": "2.0", "id": rid, "result": result})
 
     def stderr_tail(self) -> str:
-        lines = bytes(self._stderr).decode("utf-8", "replace").strip().splitlines()
+        text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", bytes(self._stderr).decode("utf-8", "replace"))
+        lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         return lines[-1] if lines else "没有更多信息"
 
     async def open_thread(self, thread_id: str | None, instructions: str, model: str | None = None) -> str:
@@ -366,7 +489,7 @@ class CodexConn:
         self._protect_directories(common)
         self._configure_memory(common)
         if thread_id:
-            r = await self.request("thread/resume", {"threadId": thread_id, **common, "developerInstructions": instructions})
+            r = await self.request("thread/resume", {"threadId": thread_id, "excludeTurns": True, **common, "developerInstructions": instructions})
         else:
             r = await self.request("thread/start", {**common, "historyMode": "paginated", "developerInstructions": instructions,
                                                     **({"dynamicTools": self.tools} if self.tools else {})})
@@ -383,7 +506,7 @@ class CodexConn:
         return self.thread_id
 
     async def _attached_fork(self, parent: str, params: dict) -> dict:
-        result = await self.request("thread/fork", {**params, "threadId": parent, "attachToSource": True})
+        result = await self.request("thread/fork", {**params, "threadId": parent, "attachToSource": True, "excludeTurns": True})
         thread = result.get("thread") or {}
         if thread.get("attachedToThreadId") != parent or not thread.get("id") or thread["id"] == parent:
             raise CodexError("Codex 未确认新对话已从普通列表隐藏，已停止本轮")
@@ -417,18 +540,41 @@ class CodexConn:
         if self.blocked_prefixes and (response.get("activePermissionProfile") or {}).get("id") != "luna":
             raise CodexError("Codex 未确认目录保护配置，已停止本轮")
 
-    async def fork_thread(self, thread_id: str, last_turn_id: str) -> str:
+    async def fork_thread(self, thread_id: str, last_turn_id: str, instructions: str = "", model: str | None = None) -> str:
         unrestricted = self.turbo and not self.delegated and not self.blocked_prefixes
         params = {"threadId": thread_id, "lastTurnId": last_turn_id,
             "cwd": self.cwd, "sandbox": "danger-full-access" if unrestricted else "workspace-write",
             "approvalPolicy": "never" if unrestricted else "untrusted",
-            "config": {"sandbox_workspace_write": {"network_access": True}}}
+            "config": {"sandbox_workspace_write": {"network_access": True}},
+            **({"developerInstructions": instructions} if instructions else {}),
+            **({"model": model} if model else {})}
         self._protect_directories(params)
         self._configure_memory(params)
-        r = await self._attached_fork(thread_id, params)
+        # paginated 模式下，分叉出的新线程只记录分叉后的新轮次；再次回退/分叉到更早的轮次时，沿 forkedFromId 回溯到真正拥有该轮次的祖先线程。
+        source = thread_id
+        seen = {source}
+        first_err: CodexError | None = None
+        while True:
+            try:
+                r = await self._attached_fork(source, params)
+                break
+            except CodexError as e:
+                if "turn not found" not in str(e).lower():
+                    raise
+                if first_err is None:
+                    first_err = e
+                try:
+                    meta = await self.request("thread/read", {"threadId": source, "includeTurns": False})
+                except CodexError:
+                    raise first_err from e
+                parent = (meta.get("thread") or {}).get("forkedFromId") or ""
+                if not parent or parent in seen:
+                    raise first_err from e
+                seen.add(parent)
+                source = parent
         self._verify_protection(r)
         tid = (r.get("thread") or {}).get("id")
-        if not tid or tid == thread_id:
+        if not tid or tid == thread_id or tid == source:
             raise CodexError("分叉没有返回新的对话编号")
         self.thread_id = tid
         self.model = str(r.get("model") or "")

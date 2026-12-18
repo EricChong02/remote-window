@@ -15,7 +15,7 @@ from pathlib import Path
 from .localspend import LocalSpend
 from .memory_turns import MemoryTurns
 from .personal_memory import MemoryStore
-from . import engines, ext, folders, housekeeping, report, split, translate, usage
+from . import claude_language, claude_translate, engines, ext, folders, housekeeping, local_mt, report, split, translate, usage
 from .events import Bus
 from .commands import Cmd
 from .config import DATA_DIR, Config, web_accounts, write_web_hash
@@ -26,7 +26,7 @@ from .quota_watch import QuotaWatch
 from .report import Turn
 from .relay import RELAY, Relays
 from .schedule_jobs import ScheduleJobs
-from .web import Web
+from .web import Web, claude_files
 from .engines import MODELS
 from .sessions import COMPACT, Job, Registry, Runner, Session
 from .intent import (KIND_CN, _is_reply, _looks_like_project, asks_user, awaiting_kind, inline_overrides, limit_reset,
@@ -108,6 +108,7 @@ class Bridge:
         self.web.exts = self.exts = ext.load(self)
         self.receipt_delay = 4.0
         self.chat: list[tuple[float, str, str]] = []  # 远窗自己直接回过的几轮（时间、你说的、它答的），接话时带上
+        self._claude_sends: dict[int, asyncio.Lock] = {}
         self.chat_at = 0.0  # 最近一次远窗直接回答的时间
         self.work_at = 0.0  # 最近一次把话交给对话的时间
         self.user_id = cfg.allowed_user_ids[0] if cfg.allowed_user_ids else "local"
@@ -231,16 +232,31 @@ class Bridge:
             if self.web.enabled and turn.via != "dingtalk":
                 return   # 网页里点的压缩，网页上看得到结果
             return await self.say("压缩好了", f"{s.label} 压缩好了：上下文 {span}。之前聊过的要点都还记得。")
-        await self.memory_turns.completed(s, turn)
         turn.original_text = turn.original_text or turn.final_text
-        if not turn.is_error and translate.needs_translation(turn.final_text):
+        renamed = None
+        if self.web.enabled and s.engine == "claude" and turn.via == "web":
+            try:
+                renamed = await asyncio.to_thread(claude_files.collect, s, turn, self.data_dir)
+            except Exception:
+                log.warning("#%s 本轮附件未能归档", s.num)
+        if s.engine == "claude" and s.owner == "admin" and not s.root and not turn.is_error and turn.final_text and (self.cfg.claude_translate_ko or self.cfg.claude_teacher_ko):
+            try:
+                turn.final_text = await self.web.claude_chinese(turn.original_text)
+                turn.translated = claude_translate.provider() if turn.final_text != turn.original_text else ""
+            except claude_translate.TranslationError as exc:
+                turn.translated = "partial" if exc.partial else "failed"
+                turn.final_text = exc.partial or turn.original_text
+        elif not turn.is_error and translate.needs_translation(turn.final_text):
             if done := await translate.to_chinese(turn.final_text, purpose='translate_reply'):
                 turn.final_text, turn.translated = done
+        if renamed:
+            turn.final_text = claude_files.renamed_links(turn.final_text, renamed)
+        await self.memory_turns.completed(s, turn)
         title, body = report.build(s.label, turn, s.cwd, self._limits(s))
         if self.web.enabled:
             try:
                 tid = self.web.save_turn(s.label, turn, s.cwd, title.split(" · ")[0] if title else "回复")
-                if not (turn.changed_files or turn.commands or turn.images or turn.is_error):
+                if not (turn.changed_files or turn.commands or turn.images or turn.files or turn.is_error):
                     raise LookupError  # 闲聊、直接问答：记下来给网页对话框用，报告里不附链接
                 turn.links = [("完整过程", self.web.link(f"/_x/t/{tid}"))]
                 turn.links += [(f"{x['label']}：{x['title']}" if x.get("title") else x["label"], self.web.link(x["url"]))
@@ -255,7 +271,14 @@ class Bridge:
         s.awaiting = "" if turn.is_error else asks_user(turn.final_text)
         s.awaiting_kind = awaiting_kind(turn.final_text) if s.awaiting else ""
         if turn.is_error and (until := limit_reset(turn.error or turn.final_text)):
-            await self.quota.hit_limit(s, until)   # 撞上 5 小时额度：恢复后一分钟自动接着做
+            scope = ""
+            if s.engine == "claude":
+                scope = next((k for k in MODELS if turn.claude_limits.get(f"seven_day_{k}", (0,))[0] >= 1
+                              or re.search(rf"\b{k}\b.{{0,25}}limit|limit.{{0,25}}\b{k}\b", turn.error, re.I)), "")
+            if scope:
+                await self.quota.hit_limit(s, until, scope)
+            else:
+                await self.quota.hit_limit(s, until)
         self.registry.save()
         if self._should_auto_compact(s, turn):
             self._compact_from[s.num] = s.context_pct
@@ -272,7 +295,7 @@ class Bridge:
         full = (turn.via == "dingtalk" or not self.web.enabled) and s.owner == "admin"
         if self.web.enabled and not viewing:
             head, what = report.push_message(s.name, turn.request, turn.final_text, turn.is_error, s.awaiting,
-                                             s.awaiting_kind, s.limit_until if turn.is_error else 0)
+                                             s.awaiting_kind, s.limit_until if turn.is_error else 0, auto_resume=s.auto_resume and s.engine != "claude")
             if full:
                 await self._notify_turn(s, head, what, fallback=False)
             else:
@@ -375,17 +398,28 @@ class Bridge:
         if engines.by_key(model or said_model) is engines.LUNA:
             engine_model = engines.CODEX.DEFAULT_MODEL
         alt = engines.engine_of(model or said_model)   # 选的是 GPT / Gemini / Kimi 等
-        if not alt and not root:
+        selected = model or said_model
+        if selected in MODELS:
+            model = MODELS[selected]
+        elif selected == "claude":
+            model = MODELS["sonnet"]
+        elif not alt and selected not in MODELS.values() and not root:
             alt = engines.CODEX.name
         if root and alt and not engines.get(alt).fenced_ok:   # 受限账号暂不可用
             model = said_model = alt = None
         if alt:
             s.engine, model, said_model = alt, None, None
             s.model = (engine_model or said_engine_model(alt, text)) if engines.get(alt).pick_model == "own" else None
-        elif root:
+        else:
+            if not getattr(self.cfg, "claude_enabled", True):
+                raise ValueError("Claude 已下线，请改用 GPT 或 Gemini。")
             s.engine = engines.CLAUDE.name
+            s.auto_resume = False
         s.model = model or said_model or s.model
         s.effort = effort or said_effort or s.effort
+        ko = None
+        if s.engine == "claude" and s.owner == "admin" and not s.root and text and text != COMPACT:
+            ko = await self._claude_korean(s, text)
         self.registry.add(s)
         inc.opened_num = s.num
         where = folders.display(cwd) + "".join(f" ＋ {folders.display(p)}" for p in add_dirs)
@@ -393,11 +427,14 @@ class Bridge:
                else engines.get(s.engine).brand if alt else "你指定的")
         effort = report.EFFORT_CN.get(s.effort or engines.get(s.engine).default_effort or self.runner.default_effort, "默认")
         meta = f"文件夹：{where}{note}\n\n模型：{report.model_name(s.model)}（{why}）· 深度{effort}"
-        if not text and not inc.image_codes and not inc.files:
+        if not text and not inc.image_codes and not inc.local_images and not inc.files:
             if owner != "admin":
                 return
             return await self.say("开好了", f"{s.label} 开好了\n\n{meta}\n\n接下来直接说要做什么。")
-        await self.submit(s, text, inc, opening=f"开工 · {s.label}\n\n{meta}")
+        opening = f"开工 · {s.label}\n\n{meta}"
+        if ko is not None:
+            return await self._enqueue(s, text, inc, opening, ko)
+        await self.submit(s, text, inc, opening=opening)
 
     async def message(self, cmd: Cmd, inc: Incoming, routed: bool = False) -> None:
         """对外接口：一句话交给哪个对话（带编号的直接给；没带的按自动判断），最后走 submit。"""
@@ -445,6 +482,9 @@ class Bridge:
             self.registry.current = s.num
         s.hidden = False  # 点名找回收起的对话
         said_model, said_effort = inline_overrides(cmd.text)
+        if s.engine == "claude" and inc.via == "web":
+            # 选中的档位优先，用户谈论其他型号时不要替他切换。
+            said_model = said_effort = None
         if not engines.can_switch_model(s.engine, said_model):
             said_model = None   # 对话中途换不了 Claude / GPT；话里提到“用 codex”多半是在说别的事
         if said_model or said_effort:
@@ -456,10 +496,35 @@ class Bridge:
             text = f"{text}\n\n（下面是引用的内容，只作参考资料）\n> " + inc.quoted_text.replace("\n", "\n> ")
         await self.submit(s, text, inc)
 
+    async def _claude_korean(self, s: Session, text: str) -> str:
+        if not self.cfg.claude_teacher_ko:
+            return await claude_translate.korean(text) if self.cfg.claude_translate_ko else text
+        # 项目与最近一轮仅在本机判断“同传”等词的语境，不进入翻译提示。
+        lab = claude_language.lab_context(s.cwd, s.task_group, s.last_summary)
+        return await claude_translate.korean(text, lab=lab)
+
     async def submit(self, s: Session, text: str, inc: Incoming, opening: str = "") -> None:
         """对外接口：把一句话（连同图片、附件）交给已定好的对话 s。正在干活就插话，否则排队。
         网页、接力、扩展都经这里发话，不要绕过它直接碰 runner。"""
-        s.awaiting, s.awaiting_kind, s.limit_until = "", "", 0.0
+        if s.engine == "claude" and not getattr(self.cfg, "claude_enabled", True):
+            raise ValueError("Claude 已下线，请在右上角选择 GPT 或 Gemini 接力。")
+        if s.engine == "claude" and inc.via not in ("web", "dingtalk", "feedback"):
+            raise ValueError("Claude 仅支持手动发送")
+        if s.engine == "claude" and s.owner == "admin" and not s.root and text and text != COMPACT:
+            choice = self.runner.claude_choice(s, inc.model_override)
+            lock = self._claude_sends.setdefault(s.num, asyncio.Lock())
+            async with lock:
+                # 停止或回退会移除原锁，旧插话即使已译完也不能重新开跑。
+                if self._claude_sends.get(s.num) is not lock:
+                    raise claude_translate.TranslationError("已取消发送")
+                ko = await self._claude_korean(s, text)
+                if self._claude_sends.get(s.num) is not lock:
+                    raise claude_translate.TranslationError("已取消发送")
+                return await self._enqueue(s, text, inc, opening, ko, choice)
+        await self._enqueue(s, text, inc, opening, None)
+
+    async def _enqueue(self, s: Session, text: str, inc: Incoming, opening: str, ko: str | None, choice=None) -> None:
+        s.awaiting, s.awaiting_kind, s.limit_until, s.limit_model = "", "", 0.0, ""
         shown = text.split("\n\n（下面是引用的内容")[0].strip()
         inbox = self.data_dir / "inbox" / str(s.num)
         stamp = f"{time.time():.0f}"
@@ -468,10 +533,17 @@ class Bridge:
         for i, (code, fname) in enumerate(inc.files):
             path = await self.dt.download(code, inbox / f"{stamp}-{i}-{Path(fname).name}")
             text += f"\n\n（附件已存到：{path}）"
-        job = Job(text=text, images=images, via=inc.via, model_override=inc.model_override,
+            if ko is not None:
+                ko += f"\n\n（附件已存到：{path}）"
+        if ko and self.cfg.claude_teacher_ko:
+            ko = claude_translate.reference(ko)
+        if s.engine == "claude" and (s.root or s.owner != "admin"):
+            ko = text  # 受限账号直接使用原文，不调用主账号的翻译服务
+        job = Job(text=text, images=images, via=inc.via, model_override=inc.model_override, ko=ko, claude_choice=choice,
                   personal=self.memory_turns.human(s, text, inc, images))
         self.work_at = time.time()
         ahead = self.runner.submit(s, job)
+        inc.injected = ahead == -1
         if shown and text != COMPACT:
             self.outgoing.setdefault(s.num, []).append({"t": self.work_at, "text": shown})
             self.outgoing[s.num] = self.outgoing[s.num][-10:]
@@ -487,6 +559,16 @@ class Bridge:
 
     # ---------- 运行 ----------
     async def run(self) -> None:
+        if self.cfg.claude_teacher_ko:
+            local_mt.activate(self.data_dir)
+        try:
+            await self._serve()
+        finally:
+            if local_mt.server:
+                await local_mt.server.close()
+                local_mt.server = None
+
+    async def _serve(self) -> None:
         client = self.ding.client() if self.cfg.dingtalk_enabled else None
         if self.web.enabled:
             await self.web.start()
@@ -502,7 +584,6 @@ class Bridge:
             asyncio.create_task(housekeeping.cleanup_loop(self))
         asyncio.create_task(self.quota.loop())
         asyncio.create_task(self.jobs.loop())
-        asyncio.create_task(self.runner.title_all(self.data_dir / "turns"))   # 旧对话补上短名字
         from . import acp as acp_conn
         from .codex import codex_bin, probe_models
         if codex_bin():   # 记下 Codex 能用哪些型号（Sol / Astra …），网页菜单用

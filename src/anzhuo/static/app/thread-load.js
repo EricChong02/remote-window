@@ -1,11 +1,124 @@
+function bqPlainText(bd) {
+  return String(bd?.innerText ?? bd?.textContent ?? '').replace(/\r\n?/g, '\n').trim();
+}
+function fitBqTa(ta) {
+  if (!ta) return;
+  ta.style.height = 'auto';
+  ta.style.height = Math.max(ta.scrollHeight || 0, 24) + 'px';
+}
+function syncBqDirty(box, val) {
+  const dirty = String(val ?? '').replace(/\r\n?/g, '\n').trim() !== (box._bqOrigText ?? '');
+  box.classList.toggle('bq-dirty', dirty);
+  const resetBtn = box.querySelector('.bq-reset');
+  if (resetBtn) resetBtn.hidden = !dirty;
+  return dirty;
+}
+function finishBqEdit(box) {
+  const bd = box.querySelector('.bq-bd');
+  const ta = box.querySelector('.bq-ta');
+  const editBtn = box.querySelector('.bq-edit');
+  const val = ta ? ta.value.replace(/\r\n?/g, '\n') : (box._bqDraft ?? '');
+  const dirty = syncBqDirty(box, val);
+  if (bd) {
+    if (dirty) {
+      box._bqDraft = val;
+      bd.textContent = val;
+      bd.classList.add('bq-edited');
+    } else {
+      delete box._bqDraft;
+      if (box._bqOrigHtml !== undefined) bd.innerHTML = box._bqOrigHtml;
+      bd.classList.remove('bq-edited');
+    }
+    bd.hidden = false;
+  }
+  ta?.remove();
+  box.classList.remove('bq-editing');
+  if (editBtn) {
+    editBtn.innerHTML = BQ_EDIT_SVG;
+    editBtn.dataset.tip = '编辑';
+    editBtn.setAttribute('aria-label', '编辑');
+    editBtn.classList.remove('active');
+  }
+}
+function startBqEdit(box) {
+  const bd = box.querySelector('.bq-bd'); if (!bd) return;
+  if (box._bqOrigText === undefined) {
+    box._bqOrigHtml = bd.innerHTML;
+    box._bqOrigText = bqPlainText(bd);
+  }
+  const cur = box._bqDraft ?? box._bqOrigText;
+  const editBtn = box.querySelector('.bq-edit');
+  let ta = box.querySelector('.bq-ta');
+  if (!ta) {
+    ta = document.createElement('textarea');
+    ta.className = 'bq-ta';
+    ta.rows = 1;
+    ta.setAttribute('aria-label', '编辑文本框内容');
+    ta.oninput = () => {
+      box._bqDraft = ta.value;
+      syncBqDirty(box, ta.value);
+      fitBqTa(ta);
+    };
+    ta.onkeydown = ev => {
+      if (ev.key === 'Escape' || (ev.key === 'Enter' && (ev.metaKey || ev.ctrlKey))) {
+        ev.preventDefault();
+        finishBqEdit(box);
+      }
+    };
+    box.appendChild(ta);
+  }
+  ta.value = cur;
+  bd.hidden = true;
+  box.classList.add('bq-editing');
+  syncBqDirty(box, cur);
+  if (editBtn) {
+    editBtn.innerHTML = BQ_DONE_SVG;
+    editBtn.dataset.tip = '完成';
+    editBtn.setAttribute('aria-label', '完成');
+    editBtn.classList.add('active');
+  }
+  fitBqTa(ta);
+  ta.focus({preventScroll: true});
+}
+function resetBqEdit(box) {
+  if (box._bqOrigText === undefined) return;
+  delete box._bqDraft;
+  const ta = box.querySelector('.bq-ta');
+  const bd = box.querySelector('.bq-bd');
+  if (ta) {
+    ta.value = box._bqOrigText;
+    fitBqTa(ta);
+    ta.focus({preventScroll: true});
+  } else if (bd) {
+    if (box._bqOrigHtml !== undefined) bd.innerHTML = box._bqOrigHtml;
+    bd.classList.remove('bq-edited');
+  }
+  syncBqDirty(box, box._bqOrigText);
+}
 document.addEventListener('click', e => {
+  const edit = e.target.closest('.bq-edit');
+  if (edit) {
+    const box = edit.closest('blockquote'); if (!box) return;
+    e.preventDefault(); e.stopPropagation();
+    if (box.classList.contains('bq-editing')) finishBqEdit(box); else startBqEdit(box);
+    return;
+  }
+  const reset = e.target.closest('.bq-reset');
+  if (reset) {
+    const box = reset.closest('blockquote'); if (!box) return;
+    e.preventDefault(); e.stopPropagation();
+    resetBqEdit(box);
+    return;
+  }
   const b = e.target.closest('.cpy'); if (!b) return;
   e.preventDefault(); e.stopPropagation();
   const box = b.closest('.cw, details.code, blockquote'); if (!box) return;
   const pre = box.querySelector('pre');
   if (pre) return copyBtn(b, pre.textContent);
+  const ta = box.querySelector('.bq-ta');
+  if (ta) return copyBtn(b, ta.value.replace(/\r\n?/g, '\n').trim());
   const bd = box.querySelector('.bq-bd') || box;
-  copyBtn(b, ((bd.innerText ?? bd.textContent) || '').trim());
+  copyBtn(b, bqPlainText(bd));
 }, true);
 function copyBtn(b, text) {
   navigator.clipboard.writeText(text).then(() => {
@@ -13,6 +126,7 @@ function copyBtn(b, text) {
     setTimeout(() => { b.innerHTML = IB.copy; b.dataset.tip = '复制'; b.classList.remove('done'); }, 1500);
   }, () => toast('没复制成'));
 }
+addEventListener('resize', () => document.querySelectorAll('blockquote.bq-editing .bq-ta').forEach(fitBqTa));
 async function forkAt(d, to, text) {
   toast('正在分叉…');
   const r = await api('fork/' + d.num, {to}).catch(() => null);
@@ -23,11 +137,21 @@ async function forkAt(d, to, text) {
 }
 // 好一会儿没新动静：3 分钟起轻轻提一句，10 分钟起提醒可能卡住了，给个“问问它”
 function tickSilence() {
-  const el = document.querySelector('.silence'); if (!el) return;
-  const m = Math.floor((Date.now() / 1000 - +el.dataset.t0) / 60);
+  if (!sel || document.hidden) return;
+  const now = Date.now();
+  const signal = activity?.num === sel ? activity : null;
+  if (esOk && heartbeatAt && now - heartbeatAt > 25000) {
+    // 网络切换后浏览器可能仍认为旧流在线，发现心跳中断立即静默重建。
+    resumeConnection();
+  }
+  const el = document.querySelector('.silence');
+  if (!el) return;
+  const at = signal ? signal.at : +el.dataset.t0 || null;
+  const waiting = signal ? signal.confirm : !!$('#col .confirm');
+  const m = at && !waiting ? Math.floor(Math.max(0, now / 1000 - at) / 60) : 0;
   const html = m >= 10 ? `<span>${m} 分钟没动静</span><button class="pill" id="askBtn">问问它</button>`
     : m >= 3 ? `<span>${m} 分钟没动静</span>` : '';
-  if (el.dataset.h !== html) { el.dataset.h = html; el.innerHTML = html; el.className = 'silence' + (m >= 10 ? ' stuck' : ''); el.dataset.t0 = el.dataset.t0;
+  if (el.dataset.h !== html) { el.dataset.h = html; el.innerHTML = html; el.className = 'silence' + (m >= 10 ? ' stuck' : '');
     const b = $('#askBtn'); if (b) b.onclick = async () => { b.disabled = true; b.textContent = '问了';
       await api('send', {num: sel, text: '现在做到哪了？是不是卡住了？卡在哪一步说一下。'}).catch(() => {}); loadThread(); }; }
 }
@@ -47,7 +171,7 @@ function saveThreads() { try { localStorage.setItem('threads', JSON.stringify([.
 addEventListener('pagehide', () => { if (cacheThread.t) saveThreads(); });
 function showCached(num) {
   const v = threadCache.get(num);
-  if (v) try { renderThread(JSON.parse(v)); } catch (e) {}
+  if (v) try { renderThread({...JSON.parse(v), cached: true, queue: []}); } catch (e) {}
 }
 
 let threadRequested = 0, threadApplied = 0, retryThread = 0;
@@ -63,7 +187,7 @@ async function loadThread() {
     retryThread = setTimeout(() => { if (current()) loadThread(); }, 3000);
   };
   try {
-    const suffix = hit ? '?' + new URLSearchParams({source: hit.source, target: hit.target}) : '';
+    const suffix = feed?.dataset?.full ? '?full=1' : hit ? '?' + new URLSearchParams({source: hit.source, target: hit.target}) : '';
     const d = await api('thread/' + num + suffix, null, {signal: AbortSignal.timeout(60000), priority: 'high'});
     if (request < threadApplied || !current()) return;
     if (d.num !== num) throw new Error('对话详情返回异常');
@@ -80,9 +204,11 @@ async function loadThread() {
     }
     const key = JSON.stringify(d) + JSON.stringify(pending[d.num] || []);
     const selText = getSelection && getSelection(); const reading = selText && !selText.isCollapsed && $('#feed') && $('#feed').contains(selText.anchorNode);
-    if (key !== lastKey && reading) { retry(); return; }
+    const editingInline = !!document.querySelector('#col .you-edit')
+      || !!document.activeElement?.closest?.('#col blockquote.bq-editing');
+    if (key !== lastKey && (reading || editingInline)) { retry(); return; }
     if (key !== lastKey) {
-      if (!hit) cacheThread(d);
+      if (!hit && !feed?.dataset?.full) cacheThread(d);
       const apply = () => {
         if (!current()) return;
         renderThread(d);

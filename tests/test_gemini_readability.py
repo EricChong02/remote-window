@@ -160,25 +160,16 @@ def test_filler_say_folded_into_process_while_substantive_progress_kept(tmp_path
     assert before == [{"k": "do", "text": "看 b.txt", "status": "error"}]
 
 
-def test_turn_page_renders_structured_think_and_tool_status_and_mermaid_vendor(tmp_path):
+def test_turn_page_removed_and_mermaid_vendor(tmp_path):
     w = Web("http://x", 0, tmp_path)
     w._logged_in = lambda req: True
     turn = Turn(started=time.time(), ended=time.time() + 5, request="排查问题", final_text="搞定了")
-    turn.timeline = [
-        {"t": time.time(), "kind": "think", "text": "**定位原因**\n检查了配置和日志"},
-        {"t": time.time(), "kind": "do", "text": "跑命令：pytest", "detail": "pytest -q", "status": "done"},
-        {"t": time.time(), "kind": "do", "text": "改 a.txt", "status": "error"},
-    ]
     tid = w.save_turn("#1", turn, str(tmp_path), "测试")
 
     async def go():
         async with TestClient(TestServer(w.app())) as client:
             r = await client.get(f"/_x/t/{tid}")
-            assert r.status == 200
-            html_body = await r.text()
-            assert "<details><summary>思考 · 定位原因</summary>" in html_body
-            assert "✓ 跑命令：pytest" in html_body
-            assert "✗ 改 a.txt" in html_body
+            assert r.status == 404
 
             # 未放本地缓存时 404，放了之后 200 返回 JS
             r404 = await client.get("/_x/vendor/mermaid.min.js")
@@ -350,20 +341,35 @@ def test_gemini_native_system_prompt_fork_and_stop_hook(tmp_path, fake_acp, monk
         prompts = [c["params"]["prompt"][0]["text"] for c in calls if c["method"] == "session/prompt"]
         assert prompts[0] == "整理一下" and prompts[1] == "补一句总结"
 
-        # 再存一条较早的历史记录，验证只能从最新一条分叉
+        # 再存一条较早的历史记录，验证任意历史回复分叉（走交接上下文）与最新回复分叉（走原生 session/fork）均生效
         b.web.save_turn("#1", Turn(started=100, ended=101, request="第一句", final_text="第一答"), str(tmp_path), "一")
         latest_id = b.web._records(1)[-1]["id"]
         b.web._logged_in = lambda req: True
         b.web._same_origin = lambda req: True
         async with TestClient(TestServer(b.web.app())) as client:
+            r_missing = await client.post("/_x/api/fork/1", json={"to": "1-999"})
+            assert (await r_missing.json())["ok"] is False
             r_old = await client.post("/_x/api/fork/1", json={"to": "1-100"})
-            assert (await r_old.json())["ok"] is False
+            d_old = await r_old.json()
+            assert d_old["ok"] is True, d_old
+            old_fnum = d_old["num"]
             r_ok = await client.post("/_x/api/fork/1", json={"to": latest_id})
             d_ok = await r_ok.json()
             assert d_ok["ok"] is True, d_ok
             fnum = d_ok["num"]
 
         b.runner.role = None
+        # 较早回复分叉：不沿用原 acp_id，首句用交接上下文新开分支
+        fs_old = b.registry.get(old_fnum)
+        assert fs_old and fs_old.forking is True and fs_old.acp_id == "" and fs_old.codex_records == ["1-100"]
+        b.runner.submit(fs_old, Job(text="从第一轮改方向", via="web"))
+        t_old = await _wait(b, old_fnum)
+        assert not t_old.is_error, t_old.error
+        assert fs_old.forking is False and fs_old.acp_id and fs_old.acp_id != s.acp_id
+        old_prompt = [c["params"]["prompt"][0]["text"] for c in fake_acp() if c["method"] == "session/prompt"][-1]
+        assert "第一句" in old_prompt and "从第一轮改方向" in old_prompt
+
+        # 最新回复分叉：走原生 session/fork
         fs = b.registry.get(fnum)
         assert fs and fs.forking is True and fs.acp_id == s.acp_id
         b.runner.submit(fs, Job(text="分叉后继续", via="web"))
@@ -371,6 +377,26 @@ def test_gemini_native_system_prompt_fork_and_stop_hook(tmp_path, fake_acp, monk
         assert not tf.is_error, tf.error
         assert fs.forking is False and fs.acp_id.startswith("fork-")
         assert any(c["method"] == "session/fork" and "_meta" in c["params"] for c in fake_acp())
+
+        # 支持回退到第一句之前（编辑重发第一句）及撤销回退
+        async with TestClient(TestServer(b.web.app())) as client:
+            r_start = await client.post("/_x/api/rewind/1", json={"to": ""})
+            d_start = await r_start.json()
+            assert d_start["ok"] is True and s.rewind_at == "__start__"
+            assert b.web._records(1) == []
+            r_undo = await client.post("/_x/api/rewind/1", json={"cancel": True})
+            assert (await r_undo.json())["ok"] is True and s.rewind_at == ""
+            assert len(b.web._records(1)) == 2
+            # 再次回退到开头后发送新首句：新开干净 ACP 会话
+            r_start2 = await client.post("/_x/api/rewind/1", json={"to": ""})
+            assert (await r_start2.json())["ok"] is True
+        prev_acp_id = s.acp_id
+        prev_last = b.runner.last[1]
+        b.runner.submit(s, Job(text="重新开始第一句", via="web"))
+        await asyncio.sleep(0.05)
+        while b.runner.busy(1) or b.runner.last.get(1) is prev_last:
+            await asyncio.sleep(0.05)
+        assert s.rewind_at == "" and s.acp_id and s.acp_id != prev_acp_id
 
     asyncio.run(go())
 

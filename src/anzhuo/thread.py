@@ -34,8 +34,53 @@ def _user_text(content) -> str | None:
 
 
 def full_messages(session_id: str, cwd: str | None, times: dict | None = None):
-    """本机已卸载 Claude 与 claude-agent-sdk，不再读取 ~/.claude/projects；历史对话统一从 turns/*.json 读取。"""
-    return []
+    """读整段对话记录，压缩过的也接上压缩前的部分。
+    SDK 的 get_session_messages 只从最近一次压缩往后读（压缩点之前的被摘要顶替），网页上就看不到早先的对话了；
+    这里顺着压缩点的 logicalParentUuid 把前面几段接回去，压缩摘要本身显示成一条“已压缩”提示。"""
+    from claude_agent_sdk._internal import sessions as sdk
+
+    content = sdk._read_session_file(session_id, cwd)
+    if not content:
+        return []
+    entries = sdk._parse_transcript_entries(content)
+    by_uuid = {e["uuid"]: e for e in entries}
+    chain = sdk._build_conversation_chain(entries)
+    seen = {e["uuid"] for e in chain}
+    while chain:
+        first = chain[0]
+        boundary = first if first.get("logicalParentUuid") else by_uuid.get(first.get("parentUuid") or "")
+        prev = by_uuid.get((boundary or {}).get("logicalParentUuid") or "")
+        if prev is None and boundary and boundary.get("logicalParentUuid"):
+            # 压缩点指向的“上一条”有时没写进记录文件（2026-11 起偶发）：改取文件里压缩点前面最近的一条正常消息
+            at = next((i for i, e in enumerate(entries) if e.get("uuid") == boundary["uuid"]), 0)
+            prev = next((e for e in reversed(entries[:at]) if e.get("type") in ("user", "assistant", "attachment")
+                         and not e.get("isSidechain") and e.get("uuid") not in seen), None)
+        if not prev or prev["uuid"] in seen:
+            break
+        part, cur = [], prev
+        while cur is not None and cur["uuid"] not in seen:
+            seen.add(cur["uuid"])
+            part.append(cur)
+            cur = by_uuid.get(cur.get("parentUuid") or "")
+        chain = part[::-1] + chain
+    if times is not None:   # 每条的时间（uuid → 秒），网页按时间把每轮记录对到回复上
+        from datetime import datetime
+        for e in chain:
+            try:
+                times[e["uuid"]] = datetime.fromisoformat(e["timestamp"].replace("Z", "+00:00")).timestamp()
+            except (KeyError, ValueError, AttributeError):
+                pass
+    out = []
+    for e in chain:
+        att = e.get("attachment") if e.get("type") == "attachment" else None
+        if isinstance(att, dict) and att.get("type") == "queued_command" and att.get("prompt"):
+            # 干活中途插的话：记录里存成“附件”，不是普通的一条，照样当你说的话显示
+            prompt = att["prompt"]
+            out.append(sdk.SessionMessage(type="user", uuid=e.get("uuid", ""), session_id=e.get("sessionId", ""),
+                                          message={"role": "user", "content": prompt}, parent_tool_use_id=None))
+        elif sdk._is_visible_message(e):
+            out.append(sdk._to_session_message(e))
+    return out
 
 
 def _remote_image_expired(content: list, sent_at: float) -> bool:
@@ -163,7 +208,41 @@ def history(messages, limit: int | None = 300, times: dict | None = None) -> lis
     return out
 
 
-def attach_records(items: list[dict], records: list[dict]) -> list[dict]:
+def _interleaved_replies(replies, it, rec):
+    """只在多条原生回复与合并原文完整对齐时，按原来的消息边界拆译文。"""
+    sep = "\n\n---\n\n"
+    source = rec.get("original_text") or rec["final_text"]
+    if not rec.get("started") or sep not in source or not source.endswith(sep + it["text"]):
+        return False
+    group, remaining = [], source
+    for reply in reversed(replies):
+        if not group and reply is not it:
+            continue
+        if (reply.get("ts") or 0) < rec["started"]:
+            break
+        text = reply["text"]
+        if not remaining.endswith(text):
+            return False
+        group.append(reply)
+        remaining = remaining[:-len(text)]
+        if not remaining:
+            break
+        if not remaining.endswith(sep):
+            return False
+        remaining = remaining[:-len(sep)]
+    if remaining or len(group) < 2:
+        return False
+    if rec.get("translated") in ("GPT Luna", "远窗", "partial") and source.count(sep) == rec["final_text"].count(sep):
+        chunks = rec["final_text"].split(sep)
+        start = 0
+        for reply in reversed(group):
+            end = start + reply["text"].count(sep) + 1
+            reply.update(claude_source=reply["text"], claude_translation=rec["translated"], text=sep.join(chunks[start:end]))
+            start = end
+    return True
+
+
+def attach_records(items: list[dict], records: list[dict], *, claude: bool = False) -> list[dict]:
     """把远窗记下的每轮记录（过程页编号、扩展附的链接）按先后对到最近几轮回复上。"""
     replies = [it for it in items if it["who"] == "claude"]
     if replies and all(it.get("ts") for it in replies):
@@ -189,6 +268,8 @@ def attach_records(items: list[dict], records: list[dict]) -> list[dict]:
         it["title"] = rec.get("title", "")
         it["images"] = rec.get("images", [])
         it["files"] = rec.get("files", [])
+        if rec.get("image_names"):
+            it["image_names"] = rec["image_names"]
         it["nfiles"], it["ncmds"] = rec.get("nfiles", 0), rec.get("ncmds", 0)
         if rec.get("final_text"):
             from .translate import is_service_error
@@ -196,14 +277,14 @@ def attach_records(items: list[dict], records: list[dict]) -> list[dict]:
             if not (rec.get('translated') and is_service_error(rec['final_text'])):
                 # Claude 一轮内收到插话时，归档可能把分开说的几段合成一份报告。
                 # 原始对话已有这些回复时，保留每段在对应插话旁的位置。
+                if _interleaved_replies(replies, it, rec):
+                    continue
                 original = rec.get("original_text") or rec["final_text"]
-                prefix, separator, last = original.rpartition("\n\n---\n\n")
-                if separator and last == it["text"] and started:
-                    earlier = {reply["text"] for reply in replies
-                               if started <= (reply.get("ts") or 0) < (it.get("ts") or 0)}
-                    if all(part in earlier for part in prefix.split(separator)):
-                        continue
                 it["text"] = rec["final_text"]
+                if claude and rec.get("translated") in ("GPT Luna", "远窗", "partial", "failed"):
+                    it["claude_translation"] = rec["translated"]
+                    if rec["translated"] != "failed":
+                        it["claude_source"] = original
     return items
 
 
@@ -211,5 +292,17 @@ _PATHS: dict[str, Path] = {}
 
 
 def transcript_path(session_id: str) -> Path | None:
-    """本机已卸载 Claude，不再扫描 ~/.claude/projects。"""
+    """Claude 对话记录文件在哪（搜索时按它的修改时间判断要不要重读）。"""
+    p = _PATHS.get(session_id)
+    if p and p.exists():
+        return p
+    hits = list((Path.home() / ".claude" / "projects").glob(f"*/{session_id}.jsonl"))
+    if hits:
+        _PATHS[session_id] = hits[0]
+        return hits[0]
     return None
+
+
+def archived(s) -> bool:
+    """卸载前的 Claude 原始记录若已缺失，只读取远窗归档，不能直接 resume。"""
+    return s.engine == "claude" and bool(s.claude_id) and transcript_path(s.claude_id) is None

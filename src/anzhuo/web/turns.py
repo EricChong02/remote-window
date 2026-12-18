@@ -35,12 +35,14 @@ class TurnsMixin:
             try:
                 out.mkdir(parents=True, exist_ok=True)
                 target = out / Path(src).name
-                shutil.copyfile(src, target)
+                if Path(src) != target:  # Claude 在翻译前已把成品归档
+                    shutil.copyfile(src, target)
                 dest.append(str(target))
             except OSError:
                 dest.append(src)
         rec = {
             "id": tid, "label": label, "title": title, "request": turn.request, "said": turn.said, "cwd": cwd,
+            "claude_originals": turn.claude_originals,
             "injected": turn.injected, "via": turn.via, "memory_inputs": [t if eligible(t) else "" for t in turn.memory_inputs], "memory_referenced": turn.memory_referenced, "interrupted": turn.interrupted,
             "started": turn.started, "ended": turn.ended, "schedule_id": turn.schedule_id, "schedule_run_id": turn.schedule_run_id, "checkpoint_before": turn.checkpoint_before, "checkpoint_after": turn.checkpoint_after, "codex_turn_id": turn.codex_turn_id, "model": turn.model, "effort": turn.effort,
             "final_text": turn.final_text, "original_text": turn.original_text or turn.final_text,
@@ -97,7 +99,7 @@ class TurnsMixin:
         return {i: path for i, value in enumerate(rec.get(key) or []) if (path := Path(value)).is_file()}
 
     async def _index(self, request: web.Request) -> web.Response:
-        """历史记录：按对话列（不是按每一轮）。点对话名回到那个对话接着聊；展开“每一轮”看各轮的完整过程页。"""
+        """历史记录：按对话列，点对话名回到那个对话接着聊。"""
         convs: dict[int, list[dict]] = {}
         for p in self.turns_dir.glob("*.json"):
             try:
@@ -117,79 +119,11 @@ class TurnsMixin:
             bits = [f"{len(rs)} 轮", time.strftime("%m-%d %H:%M", time.localtime(last(rs[0]))), rs[0].get("title", "")]
             if s and s.hidden:
                 bits.append("已删除")
-            turns = "".join(
-                f'<li><a href="{self.px}/t/{html.escape(r["id"])}">{time.strftime("%m-%d %H:%M", time.localtime(last(r)))} · '
-                f'{html.escape(r.get("request") or r.get("title") or "")}</a></li>' for r in rs[:30])
-            more = f'<li class="meta">更早的 {len(rs) - 30} 轮略</li>' if len(rs) > 30 else ""
             rows.append(f'<div class="card"><a href="{self.px}/?s={num}"><b>{html.escape(name)}</b></a>'
-                        f'<div class="meta">{html.escape(" · ".join(b for b in bits if b))}</div>'
-                        f'<details><summary class="meta">每一轮</summary><ul>{turns}{more}</ul></details></div>')
+                        f'<div class="meta">{html.escape(" · ".join(b for b in bits if b))}</div></div>')
         top = "".join(self._ext_data("history_top").values())
         return self._page("远窗 · 历史记录", top + "<h1>历史记录</h1><p class='meta'>按对话列，最近动过的在前；点名字回到那个对话。</p>"
                           + ("".join(rows) or "<p class='meta'>还没有记录。</p>"))
-
-    async def _turn_page(self, request: web.Request) -> web.Response:
-        r = self._turn(request.match_info["tid"])
-        if not r:
-            return self._page("没有这一轮", "<h1>没有这一轮的记录</h1>", 404)
-        mins = max(1, round(((r["ended"] or r["started"]) - r["started"]) / 60))
-        when = time.strftime("%m-%d %H:%M", time.localtime(r["started"]))
-        out = [f'<p class="meta"><a href="{self.px}/history">← 历史记录</a></p>',
-               f"<h1>{html.escape(r['title'])}：{html.escape(r['request'] or r['label'])}</h1>",
-               f"<p class='meta'>{html.escape(r['label'])} · {when} 起 · {mins} 分钟 · "
-               f"{html.escape(display(Path(r['cwd'])))} · {html.escape(r.get('model') or '')}</p>"]
-        if links := self.links_of(r):
-            out.append("<p>" + "".join(f'<a class="btn" href="{html.escape(x["url"])}">{html.escape(x.get("label") or "打开")}'
-                                       + (f'：{html.escape(x["title"])}' if x.get("title") else "") + "</a>" for x in links) + "</p>")
-        if r.get("error"):
-            out.append(f"<div class='card'><b>出错原因</b>：{html.escape(r['error'])}</div>")
-        if r.get('command_jobs'):
-            from ..command_jobs import CommandJobs
-            jobs = CommandJobs(self.store_path.parent / 'command_jobs')
-            states = {'running': '运行中', 'completed': '命令通过', 'failed': '命令失败', 'timeout': '超时', 'interrupted': '已中断'}
-            rows = []
-            for a in r['command_jobs']:
-                try:
-                    data = jobs.status(int(r['id'].split('-')[0]), a['job_id'])
-                    text = f"{data['title']}：{states.get(data['state'], '状态未知')}；退出码 {data.get('exit_code')}"
-                except (ValueError, OSError, KeyError):
-                    text = f"{a.get('name', '命令')}：任务记录不可读，不能确认结果"
-                rows.append('<p>' + html.escape(text) + '</p>')
-            out.append("<h2>托管命令实际状态</h2><div class='card'>" + ''.join(rows) + '</div>')
-        if r.get("final_text"):
-            out.append(f"<h2>结果</h2><div class='card say'>{_md(r['final_text'])}</div>")
-        if images := self._attachments(r, "images"):
-            out.append("<h2>截图</h2>" + "".join(f'<img src="{self.px}/t/{r["id"]}/img/{i}" loading="lazy">'
-                                                for i in images))
-        if files := self._attachments(r, "files"):
-            out.append("<h2>交给你的文件</h2><ul>" + "".join(
-                f'<li><a href="{self.px}/t/{r["id"]}/file/{i}">{html.escape(f.name)}</a></li>'
-                for i, f in files.items()) + "</ul>")
-        if r.get("changed_files"):
-            out.append("<h2>改了哪些文件</h2><ul>" + "".join(
-                f"<li><code>{html.escape(display(Path(f)))}</code></li>" for f in r["changed_files"]) + "</ul>")
-        steps = []
-        for e in r.get("timeline", []):
-            t = time.strftime("%H:%M:%S", time.localtime(e["t"]))
-            if e["kind"] == "you":
-                steps.append(f"<div class='step'><span class='t'>{t}</span><div><b>你插话</b>：{_md(e['text'])}</div></div>")
-            elif e["kind"] == "say":
-                if cleaned := strip_handoff(e["text"]):
-                    steps.append(f"<div class='step'><span class='t'>{t}</span><div class='say'>{_md(cleaned)}</div></div>")
-            elif e["kind"] == "think":
-                first = next((ln.strip().strip("*# ") for ln in str(e.get("text", "")).splitlines() if ln.strip()), "")
-                summary = f"思考 · {first[:48]}{'…' if len(first) > 48 else ''}" if first else "思考"
-                steps.append(f"<div class='step'><span class='t'>{t}</span><div><details><summary>{html.escape(summary)}</summary><div class='say'>{_md(e['text'])}</div></details></div></div>")
-            else:
-                detail = e.get("detail") or ""
-                badge = {"done": "✓ ", "error": "✗ ", "running": "… "}.get(e.get("status") or "", "")
-                label = badge + str(e.get("text", ""))
-                inner = (f"<details><summary>{html.escape(label)}</summary><pre>{html.escape(detail)}</pre></details>"
-                         if detail and detail != e["text"] else html.escape(label))
-                steps.append(f"<div class='step'><span class='t'>{t}</span><div>{inner}</div></div>")
-        if steps:
-            out.append(f"<h2>完整过程（{len(steps)} 条）</h2><div class='card'>{''.join(steps)}</div>")
-        return self._page(f"{r['label']} · {r['request'] or ''}", "".join(out))
 
     async def _turn_image(self, request: web.Request) -> web.StreamResponse:
         r = self._turn(request.match_info["tid"])

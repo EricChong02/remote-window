@@ -122,6 +122,21 @@ const sendApi=async body=>{posts.push(body);if(disconnect)throw Error('offline')
   disconnect=false;await els['#send'].onclick();
   assert.equal(posts.length,2);assert.equal(posts[0].request_id,posts[1].request_id);
   assert.deepEqual(opened,[17,7]);
+  // 明确失败时恢复发送中的空稿，保留用户另写的新草稿。
+  wireComposer((text,attachments)=>({text,folder:'scratch',...attachments}),null,noop);
+  const failed=composerDraft('new');
+  for (const other of ['', '另写的草稿']) {
+    disconnect=true;posts=[];receipt={state:'missing'};
+    failed.text='长文原话';
+    await els['#send'].onclick();
+    failed.text=other;
+    receipt={state:'done',result:{ok:false,error:'翻译超时'}};
+    await failed.attempt.check();
+    assert.equal(failed.text,other || '长文原话');
+    assert.equal(els['#ta'].value,failed.text);
+    assert.equal(failed.error,'翻译超时');
+    assert.equal(posts.length,1);
+  }
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
     subprocess.run(["node", "-e", program], check=True, capture_output=True, text=True)

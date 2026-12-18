@@ -110,7 +110,7 @@ class ListingMixin:
                 status, detail = "queued", "排队中"
             elif s.limit_until > now:
                 status = "paused"
-                detail = f"额度用完 · {time.strftime('%H:%M', time.localtime(s.limit_until))} 恢复" + ("后接着做" if s.auto_resume else "")
+                detail = f"额度用完 · {time.strftime('%H:%M', time.localtime(s.limit_until))} 恢复" + ("后接着做" if s.auto_resume and s.engine != "claude" else "")
             elif s.awaiting and s.awaiting_kind == "suggest":
                 status, detail = "idle", f"有建议：{s.awaiting}"
             elif s.awaiting:
@@ -139,14 +139,19 @@ class ListingMixin:
             me["course_url"] = "/studio-preview.html?course=/workspace/" + course + "/course.json"
         extra = {} if fenced else await asyncio.to_thread(self._ext_data, "sessions_extra", rows)   # 扩展可能要翻文件
         from ..app import router
+        claude_on = getattr(getattr(b, "cfg", None), "claude_enabled", True)
         return web.json_response({"sessions": rows, "ext": extra, "me": me, "send_receipts": True,
+                                  "claude_enabled": False if fenced else claude_on,
                                   "folders": [] if fenced else list(b.cfg.folders),
                                   "current": None if fenced else b.registry.current,
-                                  "models": [] if fenced else model_options(),
+                                  "models": [] if fenced else model_options(claude_enabled=claude_on),
                                   "codex_models": [] if fenced else [[k, display_model(k)] for k in engine_model_choices("gpt")],
+                                  "codex_efforts": {} if fenced else {k: codex_conn.supported_efforts(k) for k in engine_model_choices("gpt")},
                                   "gemini_models": [] if fenced else [[k, display_model(k)] for k in engine_model_choices("gemini")],
                                   "gemini_default": "" if fenced else (acp_conn.ENGINES["gemini"].get("default_models") or ("",))[0],
-                                  "limits": [] if not fenced else self._my_limits(acct),
+                                  "limits": (self._limits(quota.unexpired(b.runner.limits)) if claude_on else []) if not fenced else self._my_limits(acct),
+                                  "claude_checked_at": 0 if (fenced or not claude_on) else getattr(b.runner, "claude_checked_at", 0),
+                                  "claude_check_failed": False if (fenced or not claude_on) else getattr(b.runner, "claude_check_failed", False),
                                   "limits_gpt": [] if fenced else self._limits(getattr(b.runner, "limits_gpt", {})),
                                   "limits_gemini": [] if fenced else self._limits(getattr(b.runner, "limits_gemini", {})),
                                   "recent": [] if fenced else self._recent_folders(), "last_folder": "" if fenced else self._last_folder(),
@@ -237,7 +242,7 @@ class ListingMixin:
             if b.registry.current == s.num:
                 b.registry.current = None
         elif act == "autoresume":
-            s.auto_resume = bool(data.get("value"))
+            s.auto_resume = s.engine != "claude" and bool(data.get("value"))
             if s.auto_resume and s.limit_until > time.time():
                 asyncio.create_task(b.quota.auto_resume(s.num, s.limit_until))
         elif act == "dismiss":   # 不想回答了：把“等你定 / 出错了”的状态撤掉，对话回到空闲
@@ -304,15 +309,80 @@ class ListingMixin:
 
     @staticmethod
     def _cc_list(d: Path | None, limit: int | None) -> list:
-        return []
+        from claude_agent_sdk import list_sessions
+        return list_sessions(str(d) if d else None, limit, 0, False)
 
     async def _api_cc_sessions(self, request: web.Request) -> web.Response:
-        return web.json_response({"sessions": []})
+        """电脑端（终端 / IDE / 桌面端）开的 Claude Code 对话，接着聊用：读 ~/.claude/projects 的记录，不碰文件内容。
+        不带 path 列所有文件夹最近的，规则同钉钉的“接着桌面”：远窗自己开的、临时文件夹和家目录里的不算；带 path 只列那个文件夹的。"""
+        if not getattr(getattr(self.bridge, "cfg", None), "claude_enabled", True):
+            return web.json_response({"sessions": []})
+        raw = request.query.get("path", "").strip()
+        d = Path(raw).expanduser() if raw else None
+        if d and (not d.is_absolute() or not d.is_dir()):
+            return web.json_response({"error": "先选一个文件夹"}, status=400)
+        try:
+            infos = await asyncio.to_thread(self._cc_list, d, 30 if d else 150)
+        except Exception as e:  # noqa: BLE001 - SDK 读记录失败就算了，不让网页 500
+            return web.json_response({"error": f"读不到对话记录：{e}"}, status=400)
+        sessions = self.bridge.registry.sessions.values() if self.bridge else []
+        private = {s.claude_id for s in sessions if s.owner != "admin" and s.claude_id}
+        infos = [x for x in infos if x.session_id not in private]
+        mine = {s.claude_id: s.num for s in sessions if s.claude_id and s.owner == "admin"}
+        if not d:
+            ours = {s.claude_id for s in sessions if s.claude_id and not s.from_desktop}
+            cfg = getattr(self.bridge, "cfg", None)
+            scratch = Path(cfg.scratch_root).expanduser() if cfg else None
+            infos = [x for x in infos if x.session_id not in ours and x.cwd and Path(x.cwd) != Path.home()
+                     and not (scratch and Path(x.cwd).is_relative_to(scratch))][:30]
+        out = [{"id": x.session_id,
+                "title": (x.custom_title or x.summary or x.first_prompt or "（没标题）").replace("\n", " ")[:60],
+                "at": x.last_modified, "num": mine.get(x.session_id),
+                "cwd": x.cwd or (str(d) if d else "")} for x in infos]
+        return web.json_response({"sessions": out})
 
     async def _api_resume_cc(self, request: web.Request) -> web.Response:
+        """把 Claude Code 已有的对话接进远窗：建一个带 claude_id 的对话，之后的说话都 resume 它。
+        已经接过的（包括收起的）直接回到原来那个，不另开一个：两个对话续同一份记录会互相打架。"""
         if not self._same_origin(request):
             raise web.HTTPForbidden()
-        return web.json_response({"error": "本机已卸载 Claude，无法接入电脑端 Claude 对话"}, status=400)
+        b = self.bridge
+        if not getattr(getattr(b, "cfg", None), "claude_enabled", True):
+            return web.json_response({"error": "Claude 已下线"}, status=400)
+        d = await request.json()
+        try:
+            project = task_groups.selected_project(getattr(b, "cfg", None), d.get("project"))
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        path, sid = str(d.get("path", "")).strip(), str(d.get("session_id", "")).strip()
+        name = str(d.get("name", "")).strip()[:16] or "接着聊"
+        folder = Path(path).expanduser() if path else None
+        if not folder or not folder.is_absolute() or not re.fullmatch(r"[0-9A-Za-z-]{8,64}", sid):
+            return web.json_response({"error": "参数不完整"}, status=400)
+        if s := next((v for v in b.registry.sessions.values() if v.claude_id == sid), None):
+            if s.owner != "admin":
+                raise web.HTTPNotFound()
+            if s.hidden:
+                s.hidden, s.hidden_at = False, 0.0
+                s.updated = max(s.updated, time.time() - 60)
+                b.registry.save()
+            return web.json_response({"num": s.num, "name": s.name, "existing": True})
+        if not folder.is_dir():
+            return web.json_response({"error": "这段对话的文件夹已经不在了"}, status=400)
+        try:
+            found = {x.session_id: x for x in await asyncio.to_thread(self._cc_list, folder, None)}
+        except Exception:  # noqa: BLE001
+            found = {}
+        if sid not in found:   # 只接这个文件夹里真有的对话
+            return web.json_response({"error": "这个文件夹里没有这段对话"}, status=400)
+        # 几分钟内还有人写这段记录：电脑上那个窗口多半还开着。两边各自记着自己的上下文，接着用会分叉，先提醒一句
+        idle = time.time() - (found[sid].last_modified or 0) / 1000
+        if idle < DESK_FRESH and not d.get("force"):
+            return web.json_response({"warn": True, "ago": max(0, int(idle))})
+        s = b.registry.add(Session(num=b.registry.reserve_num(), name=name,
+                                   cwd=str(folder), engine="claude", claude_id=sid, from_desktop=True,
+                                   task_group=project, task_group_manual=bool(project)))
+        return web.json_response({"num": s.num, "name": s.name})
 
     async def _api_schedules(self, request: web.Request) -> web.Response:
         b = self.bridge

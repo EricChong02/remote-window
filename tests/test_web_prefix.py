@@ -145,8 +145,7 @@ def test_turn_records_carry_prefix(tmp_path):
         await c.start_server()
         try:
             await c.post("/yuanchuang/_x/login", data={"username": "u", "password": "pw"})
-            page = await (await c.get(f"/yuanchuang/_x/t/{tid}")).text()
-            assert "/yuanchuang/_x/t/" in page and re.search(r"(?<!/yuanchuang)/_x/", page) is None
+            assert (await c.get(f"/yuanchuang/_x/t/{tid}")).status == 404
             assert (await c.get(f"/yuanchuang/_x/t/{tid}/img/0")).status == 200
             assert (await c.get(f"/yuanchuang/dl/{tid}/0")).status == 200
         finally:

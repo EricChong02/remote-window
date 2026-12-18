@@ -45,6 +45,10 @@
 # subagent_model = "sonnet"    # 对话里派出的子代理默认用的模型；写 "" = 跟主对话一样
 # reply_language = "简体中文"   # 让每个对话用什么语言回复；写 "" 表示不指定
 # translate_english = false    # 默认关闭。想看中文版的思考过程和英文回复，改成 true：只用 GPT Luna；失败保留原文，不回退 Claude
+# claude_enabled = true       # 设为 false 隐藏 Claude 入口，旧对话只读
+# claude_translate_ko = false # 开启后主账号 Claude 的输入和回复可能发给 GPT Luna 做中韩双向翻译
+# 教学场景也会启用双向翻译，可能调用 GPT Luna
+# claude_teacher_ko = false   # 主账号 Claude 使用韩国信息教师场景，课件、题目等成品默认简体中文
 # extra_instructions = ""      # 你自己的固定要求，会追加给每个对话，例如：“小改动做完直接提交，不用问我”
 
 # ───────── 安全与整理（默认都是保守的）─────────

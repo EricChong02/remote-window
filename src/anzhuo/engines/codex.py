@@ -39,6 +39,11 @@ async def approve_command(runner: "Runner", s: "Session", turn: "Turn", method: 
     return {"decision": "accept" if ok else "decline"}
 
 
+def _allow_desktop(s: Session, job: Job) -> bool:
+    return (s.owner == "admin" and not s.root and s.engine == "codex" and s.model != LUNA_MODEL
+            and getattr(job, "via", "") == "web" and not job.schedule_id and job.delegation_result is None)
+
+
 class CodexEngine(Engine):
     DEFAULT_MODEL = "gpt-6.2-sol"
     name, label, tool, key = "codex", "GPT", "Codex", "gpt"
@@ -220,6 +225,8 @@ class CodexEngine(Engine):
             options["blocked_prefixes"] = protected
         if delegated:
             options["delegated"] = True
+        if _allow_desktop(s, job):
+            options["desktop"] = True
         if turbo:
             options["turbo"] = True
         conn = codex_conn.CodexConn(s.cwd, on_event, on_request, home=codex_conn.home_for(s), **options)
@@ -230,10 +237,32 @@ class CodexEngine(Engine):
                               **({"imgs": [str(p) for p in job.images]} if job.images else {})})   # 记下图在哪，网页上才能把你发的图再显示出来
         try:
             await conn.start()
-            if s.rewind_at:
+            instructions = codex_instructions(getattr(runner, "language", "简体中文"), "" if delegated else getattr(runner, "extra_instructions", "")) + "\n" + rl.get("append", "")
+            if s.rewind_at == "__start__":
+                s.codex_id = None
+                s.codex_isolated = True
+                s.codex_records = []
+                s.rewind_at = s.rewind_note = s.codex_cut_turn = ""
+                s.forking = False
+                s.codex_pending_hidden = []
+                s.codex_file_undo = ""
+                s.context_pct = s.context_tokens = None
+                s.codex_id = await conn.open_thread(None, instructions, s.model or None)
+                runner.registry.save()
+            elif s.rewind_at:
                 if not s.codex_id or not s.codex_cut_turn:
                     raise codex_conn.CodexError("找不到回退位置，原对话未改动")
-                new_id = await conn.fork_thread(s.codex_id, s.codex_cut_turn)
+                try:
+                    import inspect
+                    sig = inspect.signature(conn.fork_thread)
+                    if "instructions" in sig.parameters:
+                        new_id = await conn.fork_thread(s.codex_id, s.codex_cut_turn, instructions=instructions, model=s.model or None)
+                    else:
+                        new_id = await conn.fork_thread(s.codex_id, s.codex_cut_turn)
+                except codex_conn.CodexError as e:
+                    if "already has an active writer" in str(e):
+                        raise codex_conn.CodexError("原对话还在运行中，请等它这一轮跑完（或先停止它）再发消息") from e
+                    raise
                 s.codex_id = new_id
                 s.rewind_at = s.rewind_note = s.codex_cut_turn = ""
                 s.forking = False
@@ -244,8 +273,7 @@ class CodexEngine(Engine):
             else:
                 if not s.codex_id:
                     s.codex_isolated = True
-                s.codex_id = await conn.open_thread(s.codex_id, codex_instructions(runner.language, "" if delegated else runner.extra_instructions) + "\n" + rl.get("append", ""),
-                                                    s.model or None)
+                s.codex_id = await conn.open_thread(s.codex_id, instructions, s.model or None)
             turn.model = f"GPT（{conn.model}）" if conn.model else turn.model
             if job.text == COMPACT:   # 压缩上下文
                 before = s.context_pct
@@ -269,6 +297,7 @@ class CodexEngine(Engine):
                             continue
                     context = relay.handoff(s, records) + "\n" + s.last_summary
                     text = "历史对话参考资料：\n" + context + "\n\n用户这次说：\n" + text
+                effort = codex_conn.clamp_effort(s.model or conn.model, effort) or effort
                 turn.codex_turn_id = await conn.start_turn(text, job.images, effort, s.model or None)
                 if delegated and turn.interrupted:
                     await conn.interrupt()

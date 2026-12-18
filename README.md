@@ -2,7 +2,7 @@
 
 <p align="center"><b>让电脑上的 AI 助手干活，从手机、平板或电脑浏览器接着聊。</b></p>
 
-> 把这句话交给本机的 AI 编程助手：请安装 https://github.com/EricChong02/anzhuo ，先读 AGENTS.md 和 docs/AI协助安装.md，检查我的环境，一次问清我的使用习惯，再按我的回答安装并用我选的 AI 测试。
+> 把这句话交给本机的 AI 编程助手：请安装 https://github.com/EricChong02/remote-window ，先读 AGENTS.md 和 docs/AI协助安装.md，检查我的环境，一次问清我的使用习惯，再按我的回答安装并用我选的 AI 测试。
 
 <p align="center">
   <img src="docs/images/desk-decision.png" height="236" alt="电脑浏览器里的远窗：左边对话列表，右边是它提出的三个方案">
@@ -80,7 +80,7 @@ GPT 和 Claude 的中途回复会按聊天顺序显示，工作卡片跟在最�
 只想知道它长什么样？演示模式会起一个带虚构对话的远窗，**不连 Claude、不碰你的文件夹和钥匙串**：
 
 ```bash
-git clone https://github.com/EricChong02/anzhuo.git
+git clone https://github.com/EricChong02/remote-window.git anzhuo
 cd anzhuo
 uv sync                              # 需要 uv 和 Python 3.13+，见下面“安装”
 .venv/bin/python scripts/demo.py     # 打开 http://127.0.0.1:8799 ，账号 demo，密码 demo
@@ -93,7 +93,7 @@ uv sync                              # 需要 uv 和 Python 3.13+，见下面“
 手动安装需要 Mac 或 Windows 电脑、[uv](https://docs.astral.sh/uv/) 和你准备使用的 AI 引擎。下方示例以 Claude 为例。只用其他引擎时，跳过 Claude 登录，按 [AI 协助安装](docs/AI协助安装.md) 中对应的引擎配置。
 
 ```bash
-git clone https://github.com/EricChong02/anzhuo.git && cd anzhuo
+git clone https://github.com/EricChong02/remote-window.git anzhuo && cd anzhuo
 uv sync                                                    # 1. 装依赖
 mkdir -p ~/.config/anzhuo
 cp config.example.toml ~/.config/anzhuo/config.toml        # 2. 放好配置（默认就能用，不用改）

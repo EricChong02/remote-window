@@ -266,3 +266,54 @@ def test_rate_does_not_count_end_of_turn_cost_twice(tmp_path):
     spend.buckets={};spend._idx=None
     assert usage.rate(rows,0,spend)==1  # 本机记录缺失时才整体退回对话口径
 
+
+
+def test_claude_output_survives_translation_and_is_private(tmp_path, monkeypatch):
+    from anzhuo import claude_translate
+
+    async def go():
+        b, a, _, _ = _bridge(tmp_path)
+        b.cfg.claude_translate_ko = True
+        a.engine, a.model = "claude", "claude-sonnet-5-5"
+        b.web.watch[a.num] = time.time()
+        monkeypatch.setattr(b.memory_turns, "completed", lambda *args: asyncio.sleep(0))
+        work = tmp_path / "成品 (1)"
+        work.mkdir()
+        pdf, pic = work / "教案 1.pdf", work / "封面.png"
+        pdf.write_bytes(b"%PDF-1.4 test")
+        pic.write_bytes(b"image")
+        raw = f"[교안](<{pdf}>)\n![표지]({pic.as_uri()})"
+        t = Turn(started=time.time()-3, ended=time.time()+0.1, via="web", final_text=raw,
+                 commands=["python build.py"], request="做份教案", changed_files=[str(pic)])
+
+        async def translate(text):
+            assert text == raw
+            pdf.unlink()
+            pic.unlink()
+            return raw.replace("교안", "教案").replace("표지", "封面")
+
+        monkeypatch.setattr(claude_translate, "chinese", translate)
+        await b._turn_done(a, t)
+        reply = b.web._read_history(a)[-1]
+        assert reply["claude_source"] == raw
+        assert len(reply["files"]) == len(reply["images"]) == 1
+        file, image = reply["files"][0], reply["images"][0]
+        assert file["name"] == pdf.name
+        assert reply["text"] == f'[教案]({file["url"]})\n![封面]({image})'
+        admin = await _login(b, "admin", "demo-admin-test")
+        guest = await _login(b, "user", "demo-guest-test")
+        try:
+            for url in (file["url"], image):
+                assert (await guest.get(url)).status in (403, 404)
+            preview = await admin.get(file["url"])
+            assert preview.status == 200 and preview.headers["Content-Disposition"].startswith("inline")
+            assert await preview.read() == b"%PDF-1.4 test"
+            download = await admin.get(file["url"]+"?download=1")
+            assert download.headers["Content-Disposition"].startswith("attachment")
+            assert await download.read() == b"%PDF-1.4 test"
+            assert await (await admin.get(image)).read() == b"image"
+        finally:
+            await admin.close()
+            await guest.close()
+
+    asyncio.run(go())

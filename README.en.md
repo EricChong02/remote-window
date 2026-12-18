@@ -56,7 +56,7 @@ Nothing is opened on your computer's firewall: the web server only listens on `1
 Requirements: macOS (the platform it was built and tested on — Keychain, launchd) or Windows (adapted in this repo — see below), [uv](https://docs.astral.sh/uv/) (installs Python 3.13+), a Claude account.
 
 ```bash
-git clone https://github.com/EricChong02/anzhuo.git && cd anzhuo
+git clone https://github.com/EricChong02/remote-window.git anzhuo && cd anzhuo
 uv sync
 
 # Just look around — fictional conversations, no AI, nothing touched:

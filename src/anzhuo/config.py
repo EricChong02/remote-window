@@ -70,6 +70,9 @@ class Config:
     reply_language: str = "简体中文"  # 让每个对话用什么语言回复；写成空字符串 = 不指定
     extra_instructions: str = ""  # 你自己追加给每个对话的固定要求（比如“做完小任务直接提交，不要问”）
     translate_english: bool = False  # 默认关闭。打开后，将回复及进度中的英文正文译成中文：只用 GPT-6 Luna，失败保留原文
+    claude_enabled: bool = True  # 是否启用 Claude 入口与调度；false = 界面和调度彻底屏蔽，历史 Claude 对话只读
+    claude_translate_ko: bool = False  # 主账号主动开启中韩双向翻译
+    claude_teacher_ko: bool = False  # 主账号的韩语教学工作场景，仅用于手动 Claude 对话
     # ---- 安全与整理 ----
     auto_review: bool = False  # 危险命令交给 AI 审核员判断；false = 都等你点“允许”（默认）
     turbo_mode: bool = False  # 无限制自动执行（Turbo）：Antigravity 加 --dangerously-skip-permissions，Codex 用 danger-full-access + never，不再经审核员或手动弹窗确认

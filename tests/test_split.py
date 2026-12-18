@@ -23,7 +23,7 @@ def test_normalize_and_legacy():
     t = split.normalize(None)
     assert t["design"]["use"] == "gemini" and t["dev"]["use"] == "gemini" and t["simple"]["use"] == "gemini"
     assert t["design"]["backup"] == "gpt" and t["dev"]["backup"] == "gpt"
-    assert split.normalize(None, {"dev_model": "haiku"})["dev"]["use"] == "gemini"           # 已下线 Claude 老写法洗回默认
+    assert split.normalize(None, {"dev_model": "haiku"})["dev"]["use"] == "gemini"           # 自动分工不使用 Claude
     assert split.normalize({"dev": "gpt"}, {"dev_model": "haiku"})["dev"]["use"] == "gpt"    # 新写法优先，简写也认
     assert split.normalize({"dev": {"model": "x"}})["dev"] == {"use": "gemini", "model": "x", "effort": "", "backup": ""}
     assert split.normalize({"dev": {"use": "deepseek", "backup": "sonnet"}})["dev"] == {
@@ -64,7 +64,7 @@ def test_choose_respects_deepseek_block_and_fenced(both):
 def test_choose_within_named_engine(both):
     c = cfg(dev={"use": "gpt", "backup": "gemini"})
     got = split.choose(c, "dev", engine="claude")
-    assert got.pick == "gpt" and "Claude 已卸载" in got.note
+    assert got.pick == "sonnet" and not got.note
     assert split.choose(c, "dev", engine="gemini").pick == "gemini"
     assert split.choose(cfg(dev={"use": "gemini"}), "dev", engine="deepseek").pick == "gpt"
 
@@ -225,4 +225,33 @@ def test_new_work_session_and_explicit_models(both, tmp_path, monkeypatch, used)
             if text == "整理工作通知" and used >= .8:
                 assert b.registry.get(n).model in (None, CODEX.DEFAULT_MODEL)
         assert "Gemini" in submitted[-1] and "分工表" not in submitted[-1]
+    asyncio.run(go())
+
+
+def test_gpt_gemini_quota_fallback_and_gemini_refresh(both):
+    """GPT / Gemini 双向额度撞线自动回退，且自动分流前也会刷新 Gemini 额度。"""
+    import asyncio
+    from types import SimpleNamespace as NS
+
+    # 无显式备选时，GPT 撞线自动回退 Gemini，Gemini 撞线自动回退 GPT
+    assert split.choose(cfg(work={"use": "gpt", "backup": ""}), "work", limits_gpt={"five_hour": (1.0, None)}).pick == "gemini"
+    assert split.choose(cfg(design={"use": "gemini", "backup": ""}), "design", limits_gemini={"five_hour": (1.0, None)}).pick == "gpt"
+
+    async def go():
+        refreshed = []
+        runner = NS(limits_gpt={}, limits_gemini={})
+
+        async def refresh_gpt():
+            refreshed.append("gpt")
+
+        async def refresh_gemini():
+            refreshed.append("gemini")
+            runner.limits_gemini = {"five_hour": (1.0, None)}
+
+        runner.refresh_gpt_usage = refresh_gpt
+        runner.refresh_gemini_usage = refresh_gemini
+        bridge = NS(cfg=cfg(design={"use": "gemini", "backup": "gpt"}), runner=runner, quota_levels={})
+        choice = await split.auto_choose(bridge, "design")
+        assert "gemini" in refreshed and choice.pick == "gpt"
+
     asyncio.run(go())

@@ -20,7 +20,7 @@ if TYPE_CHECKING:
 # batch：批量机械活（多文件按规则审查并写报告、批量替换改名、写测试或压测脚本、补文档）——在 Claude 长对话里做最贵
 KINDS = ('backend', 'algorithm', 'data', 'performance', 'batch')
 # 作者 2026-12-05：后端活用 GPT Astra、中等思考（GPT 改后端强）；其余用 Sol、高思考
-PICK = {'backend': {'model': 'gpt-6.2-astra', 'effort': 'medium'}, '*': {'model': CODEX.DEFAULT_MODEL, 'effort': 'high'}}
+PICK = {'backend': {'model': 'gpt-6.3-astra', 'effort': 'medium'}, '*': {'model': CODEX.DEFAULT_MODEL, 'effort': 'high'}}
 
 RULES = """这是主会话交接给你的子任务。使用当前项目目录，只处理列出的改动范围。
 保留项目里其他人已有的改动。要改范围外的文件时先报告原因，等主会话核验。不要提交、推送、部署或继续委派。

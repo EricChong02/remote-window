@@ -84,6 +84,7 @@ function wireComposer(buildBody, onSent, onOpening, newKey = 'new') {
     thumbs.hidden = !state.images.length && !state.files.length;
     thumbs.innerHTML = state.images.map((u, i) => `<span class="thumb"><img src="${u}"><button data-i="${i}">×</button></span>`).join('')
       + state.files.map((f, i) => `<span class="thumb chipf">${ICON.doc}<span>${esc(f.name)}</span><button data-f="${i}">×</button></span>`).join('');
+    thumbs.querySelectorAll('.thumb img').forEach((img, i) => img.onclick = () => viewImage([...state.images], i));
     thumbs.querySelectorAll('button[data-i]').forEach(b => b.onclick = () => { state.images.splice(+b.dataset.i, 1); paint(); });
     thumbs.querySelectorAll('button[data-f]').forEach(b => b.onclick = () => { state.files.splice(+b.dataset.f, 1); paint(); });
   };
@@ -186,6 +187,11 @@ function wireComposer(buildBody, onSent, onOpening, newKey = 'new') {
       }
       state.error = r.ok ? '' : r.error || '没发出去，再试一次';
       if (r.ok) clearSentDraft();
+      else if (!state.text.trim() && originalText.trim()) {
+        // 已确定未送达时恢复被清空的文本，不覆盖等待期间另写的草稿。
+        state.text = originalText;
+        flushComposerText(); saveComposerText(key, originalText);
+      }
       paintNow();
       if (r.ok && r.num) {
         if (key.startsWith('new') && !state.text && !state.images.length && !state.files.length) composerDrafts.delete(key);
@@ -288,14 +294,18 @@ function placeWhereMenu() {
   const left = Math.max(main.left, vv ? vv.offsetLeft : 0) + 8;
   const right = Math.min(main.right, vv ? vv.offsetLeft + vv.width : innerWidth) - 8;
   const anchor = button.getBoundingClientRect();
-  const above = Math.max(0, anchor.top - 6 - top), below = Math.max(0, bottom - anchor.bottom - 6);
-  const down = below >= Math.min(menu.scrollHeight, 420) || below > above;
+  const above = Math.max(0, anchor.top - 8 - top), below = Math.max(0, bottom - anchor.bottom - 8);
+  const down = below >= Math.min(menu.scrollHeight, 220) || below > above;
   const room = down ? below : above;
-  const width = Math.max(0, Math.min(340, right - left));
+  const width = Math.max(196, Math.min(256, right - left));
   menu.style.width = width + 'px';
-  menu.style.maxHeight = Math.max(0, Math.min(420, room)) + 'px';
-  menu.style.left = Math.max(left, Math.min(anchor.left, right - width)) + 'px';
-  menu.style.top = (down ? Math.max(top, anchor.bottom + 6) : Math.max(top, anchor.top - 6 - menu.getBoundingClientRect().height)) + 'px';
+  menu.style.maxHeight = Math.max(120, Math.min(440, room)) + 'px';
+  const menuLeft = Math.max(left, Math.min(anchor.left, right - width));
+  menu.style.left = menuLeft + 'px';
+  menu.style.top = (down ? Math.max(top, anchor.bottom + 8) : Math.max(top, anchor.top - 8 - menu.getBoundingClientRect().height)) + 'px';
+  menu.dataset.dir = down ? 'down' : 'up';
+  const originX = Math.max(16, Math.min(width - 16, Math.round(anchor.left + anchor.width / 2 - menuLeft)));
+  menu.style.transformOrigin = `${originX}px ${down ? '0%' : '100%'}`;
 }
 addEventListener('resize', placeWhereMenu);
 if (window.visualViewport) {

@@ -253,30 +253,63 @@ class AcpEngine(Engine):
                 mcp_servers.append(await mcp_server.start())
             fresh = not s.acp_id
             rewind_context = ""
-            if s.forking and s.acp_id:
-                session_id = await conn.fork_session(s.acp_id, system_prompt=rules, mcp_servers=mcp_servers)
-                s.forking = False
-                s.rewind_at = s.rewind_note = ""
-                s.context_pct = s.context_tokens = None
-            elif s.rewind_at and not s.forking:
-                from .. import relay
+            turns_dir = runner.registry.path.parent / "turns"
+
+            def _collect_records(stop_at: str = "") -> list[dict]:
                 hidden = set(getattr(s, "codex_hidden", []))
-                turns_dir = runner.registry.path.parent / "turns"
-                kept_records = []
-                for path in sorted(turns_dir.glob(f"{s.num}-*.json")):
-                    if path.stem in hidden:
+                inherited = [tid for tid in getattr(s, "codex_records", []) if re.fullmatch(r"\d+-\d+", tid) and tid not in hidden]
+                own = sorted((p for p in turns_dir.glob(f"{s.num}-*.json") if re.fullmatch(r"\d+-\d+", p.stem) and p.stem not in hidden),
+                             key=lambda p: int(p.stem.split("-")[1]))
+                paths = [turns_dir / f"{tid}.json" for tid in inherited] + own
+                seen_ids: set[str] = set()
+                out: list[dict] = []
+                for path in paths:
+                    if path.stem in seen_ids:
                         continue
+                    seen_ids.add(path.stem)
                     try:
                         rec = json.loads(path.read_text())
                     except (ValueError, OSError):
                         continue
-                    kept_records.append(rec)
-                    if rec.get("id") == s.rewind_at:
+                    out.append(rec)
+                    if stop_at and rec.get("id") == stop_at:
                         break
+                return out
+
+            if s.rewind_at == "__start__":
+                s.acp_id = ""
+                s.codex_records = []
+                fresh = True
+                session_id = await conn.open_session(None, system_prompt=rules, mcp_servers=mcp_servers)
+                s.forking = False
+                s.rewind_at = s.rewind_note = ""
+                s.codex_pending_hidden = []
+                s.codex_file_undo = ""
+                s.context_pct = s.context_tokens = None
+            elif s.forking and s.acp_id:
+                try:
+                    session_id = await conn.fork_session(s.acp_id, system_prompt=rules, mcp_servers=mcp_servers)
+                except acp_conn.AcpError:
+                    log.warning("#%s 原生会话分叉失败，改用交接上下文新开分支", s.num, exc_info=True)
+                    from .. import relay
+                    kept_records = _collect_records(s.rewind_at)
+                    if kept_records:
+                        rewind_context = relay.handoff(s, kept_records)
+                    fresh = True
+                    session_id = await conn.open_session(None, system_prompt=rules, mcp_servers=mcp_servers)
+                s.forking = False
+                s.rewind_at = s.rewind_note = ""
+                s.codex_pending_hidden = []
+                s.codex_file_undo = ""
+                s.context_pct = s.context_tokens = None
+            elif s.rewind_at:
+                from .. import relay
+                kept_records = _collect_records(s.rewind_at)
                 if kept_records:
                     rewind_context = relay.handoff(s, kept_records)
                 fresh = True
                 session_id = await conn.open_session(None, system_prompt=rules, mcp_servers=mcp_servers)
+                s.forking = False
                 s.rewind_at = s.rewind_note = ""
                 s.codex_pending_hidden = []
                 s.codex_file_undo = ""
@@ -469,7 +502,8 @@ def thinking_value(effort: str, option: dict | None) -> str:
     """远窗的思考深度（low…max）→ 这个助手“思考”配置项里最接近的取值（各家不一样：off/on、low/high/max……）。"""
     have = [str(x.get("value")) for x in (option or {}).get("options") or []]
     prefs = {"low": ["low", "off", "minimal"], "medium": ["medium", "high", "on"], "high": ["high", "on", "medium"],
-             "xhigh": ["xhigh", "extra", "max", "high", "on"], "max": ["max", "xhigh", "extra", "high", "on"]}.get(effort, [effort])
+             "xhigh": ["xhigh", "extra", "max", "high", "on"], "max": ["max", "xhigh", "extra", "high", "on"],
+             "ultra": ["max", "xhigh", "extra", "high", "on"], "persistent": ["max", "xhigh", "extra", "high", "on"]}.get(effort, [effort])
     return next((v for v in prefs if v in have), "")
 
 

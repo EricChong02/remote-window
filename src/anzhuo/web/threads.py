@@ -12,11 +12,11 @@ from pathlib import Path
 
 from aiohttp import web
 
-from .. import engines, thread, translate
+from .. import claude_translate, engines, thread, translate
 from ..cleanup import attachment_expired
 from ..sessions import COMPACT
 from ..cards import parse_decision, suggested_reply
-from ..engines.base import same_reply, strip_handoff
+from ..engines.base import replace_attachment_links, same_reply, strip_handoff
 from ..engines.claude import NOISE
 from ..folders import display
 from ..report import EFFORT_CN, live_agents
@@ -27,6 +27,10 @@ ZH_CACHE_MAX = 10000   # 翻译缓存最多留多少条（约 6MB），淘汰最
 ZH_SAVE_GAP = 10       # 翻译缓存落盘的最短间隔（秒）
 
 log = logging.getLogger(__name__)
+
+
+def _zh_key(text: str, claude: bool = False) -> str:
+    return ("claude:" if claude else "") + hashlib.sha1(text.encode()).hexdigest()
 
 
 def _main_reply(entry: dict) -> bool:
@@ -71,18 +75,44 @@ def _insert_live_replies(items: list[dict], timeline: list[dict]) -> tuple[list[
     return ordered, process
 
 
+def _attachment_previews(text: str, images: dict[str, list[str]], files: list[dict]) -> str:
+    def render(image: bool, label: str, path: str, markup: str) -> str:
+        name = Path(path).name
+        label = label or name
+        matches = images.get(name, [])
+        if not image and not matches:
+            urls = [f["url"] for f in files if f["name"] == name]
+            if len(urls) == 1:
+                return f"[{label}]({urls[0]})"
+            return f"**{label}**（附件不可用）"
+        if len(matches) == 1:
+            return f"![{label}]({matches[0]})"
+        return f"**{label}**（图片不可用）"
+
+    return replace_attachment_links(text, render)
+
+
 class ThreadsMixin:
     def _records(self, num: int) -> list[dict]:
         out = []
         for p in self._turn_paths(num):
             try:
                 r = json.loads(p.read_text())
+                if r.get("translated") in ("failed", "partial") and r.get("original_text"):
+                    cached = self._zh.get(_zh_key(r["original_text"], True))
+                    if cached and not translate.is_service_error(cached) and not claude_translate.untranslated(cached):
+                        r.update(final_text=cached, translated=claude_translate.provider())
                 fs = [{"name": f.name, "size": f.stat().st_size, "url": f"{self.web_prefix}/dl/{r['id']}/{i}"}
                       for i, f in self._attachments(r, "files").items()]
-                out.append({"id": r["id"], "title": r.get("title", ""), "request": r.get("request", ""), "started": r.get("started"), "ended": r.get("ended"), "links": self.links_of(r), "files": fs,
+                images, images_by_name = [], {}
+                for i, f in self._attachments(r, "images").items():
+                    url = f"{self.px}/t/{r['id']}/img/{i}"
+                    images.append(url)
+                    images_by_name.setdefault(f.name, []).append(url)
+                out.append({"id": r["id"], "claude_originals": r.get("claude_originals", []), "title": r.get("title", ""), "request": r.get("request", ""), "started": r.get("started"), "ended": r.get("ended"), "links": self.links_of(r), "files": fs,
                             "checkpoint_before": r.get("checkpoint_before", ""), "checkpoint_after": r.get("checkpoint_after", ""), "codex_turn_id": r.get("codex_turn_id", ""), "model": r.get("model", ""), "effort": r.get("effort", ""), "nfiles": len(r.get("changed_files") or []), "ncmds": len(r.get("commands") or []),
-                            "images": [f"{self.px}/t/{r['id']}/img/{i}" for i in self._attachments(r, "images")],
-                            "final_text": r.get("final_text", ""), "original_text": r.get("original_text", ""), "translated": r.get("translated", "")})
+                            "images": images, "image_names": {urls[0]: name for name, urls in images_by_name.items() if len(urls) == 1},
+                            "final_text": _attachment_previews(r.get("final_text") or "", images_by_name, fs), "original_text": r.get("original_text", ""), "translated": r.get("translated", "")})
             except (OSError, json.JSONDecodeError, KeyError):
                 continue
         return out
@@ -165,7 +195,7 @@ class ThreadsMixin:
         files = self._turn_paths(s.num)
         if s.claude_id and (path := thread.transcript_path(s.claude_id)):
             files.append(path)
-        h = hashlib.sha256(f"v4:{s.owner}:{s.engine}:{s.claude_id}:{s.cwd}:{s.rewind_at}".encode())
+        h = hashlib.sha256(f"v5:{s.owner}:{s.engine}:{s.claude_id}:{s.cwd}:{s.rewind_at}".encode())
         for path in files:
             try:
                 st = path.stat()
@@ -179,16 +209,33 @@ class ThreadsMixin:
         return h.hexdigest()
 
     def _read_history(self, s, *, full: bool = False) -> list[dict]:
-        if engines.get(s.engine).history == "records":
+        if engines.get(s.engine).history == "records" or thread.archived(s) or not s.claude_id:
             items = self._codex_history(s.num, full=full)
-        elif s.claude_id:
+        else:
             times: dict = {}
             msgs = thread.full_messages(s.claude_id, s.cwd, times)
             items = thread.history(msgs, limit=None if full else 300, times=times)
-        else:
-            return []
-        items = thread.attach_records(items, self._records(s.num))
+        records = self._records(s.num)
+        if s.engine == "claude" and s.claude_id and not thread.archived(s):
+            self._restore_claude_inputs(s, items, records)
+        items = thread.attach_records(items, records, claude=s.engine == "claude")
         return display_items(items)
+
+    def _restore_claude_inputs(self, s, items, records):
+        originals = [pair for r in records for pair in r.get("claude_originals", [])]
+        active = getattr(self.bridge.runner, "turns", {}).get(s.num)
+        if not active and s.num in getattr(self.bridge.runner, "finishing", ()):
+            active = self.bridge.runner.last.get(s.num)
+        if active and not any(r.get("started") == active.started for r in records):
+            originals.extend(getattr(active, "claude_originals", []))
+        parent, seen = s, {s.num}
+        while parent.fork_from and parent.fork_from not in seen:
+            parent = self.bridge.registry.get(parent.fork_from)
+            if not parent or parent.owner != s.owner:
+                break
+            seen.add(parent.num)
+            originals[:0] = [pair for r in self._records(parent.num) for pair in r["claude_originals"]]
+        claude_translate.restore(items, originals)
 
     @staticmethod
     def _search_token(ordinal: int, text: str) -> str:
@@ -206,7 +253,9 @@ class ThreadsMixin:
                 if index.key(s.num) == key:
                     return key, False
                 items = self._read_history(s, full=True)
-                if s.rewind_at:
+                if s.rewind_at == "__start__":
+                    items = []
+                elif s.rewind_at:
                     cut = next((i for i, it in enumerate(items) if it.get("end") == s.rewind_at), None)
                     if cut is not None:
                         items = items[:cut + 1]
@@ -326,7 +375,12 @@ class ThreadsMixin:
             return items[min(max(0, ordinal - 20), max(0, len(items) - 300)):]
         return items[-300:]
 
-    async def _api_thread(self, request: web.Request) -> web.Response:
+    async def _api_chapters(self, request: web.Request) -> web.Response:
+        if request.get("owner") != "admin":
+            raise web.HTTPForbidden()
+        return await self._api_thread(request, chapters=True)
+
+    async def _api_thread(self, request: web.Request, *, chapters=False) -> web.Response:
         b = self.bridge
         num = int(request.match_info["num"])
         s = b.registry.get(num)
@@ -335,17 +389,32 @@ class ThreadsMixin:
         latest = self._relay_latest(s)
         if latest.num != num:
             return web.json_response({"num": num, "redirect": latest.num})
+        cfg = getattr(b, "cfg", None)
+        manual_claude = (s.engine == "claude" and s.owner == "admin" and not s.root
+                         and (getattr(cfg, "claude_translate_ko", False) or getattr(cfg, "claude_teacher_ko", False)))
         chain = self._relay_chain(s)
         source_arg = request.query.get("source", "")
         target = request.query.get("target", "")
         source = int(source_arg) if re.fullmatch(r"[0-9]{1,12}", source_arg) and re.fullmatch(r"[0-9]{1,12}-[a-f0-9]{16}", target) else None
-        items = await self._history_for_view(s, source, target)
+        async def visible(segment):
+            if request.query.get("full") == "1":
+                return await self._saved_items(segment, full=True)
+            return await self._history_for_view(segment, source, target)
+
+        items = await visible(s)
         turn = b.runner.turns.get(num)
         if turn and engines.get(s.engine).history != "records":
             # Claude 会边写边落盘。在当前轮结束前，由实时消息负责展示这部分正文。
             items = [it for it in items if not (
                 it["who"] == "claude" and not it.get("tid") and (it.get("ts") or 0) >= turn.started
             )]
+        if manual_claude and num in getattr(b.runner, "finishing", ()):
+            last_turn = b.runner.last.get(num)
+            if last_turn:
+                for item in items:
+                    if item["who"] == "claude" and not item.get("tid") and (item.get("ts") or 0) >= last_turn.started:
+                        prefix = claude_translate.preview_prefix(item["text"])
+                        item.update(text=prefix or "正在翻译…", claude_translation="pending")
         # 先把还没进历史的消息接在后面，等历史读到原话再移除临时气泡。
         # 带图的话在记录里是“[图片]\n原话”，比对时去掉图片占位、只看原话开头
         # 排队的几条可能以空行合并；收到时间精确到毫秒，同一句重发时只认本次发出后的记录。
@@ -354,7 +423,9 @@ class ThreadsMixin:
         if not b.runner.busy(num):
             out.clear()  # 中断或撤回后，没有进历史的临时气泡也已结束。
         out[:] = [o for o in out if not any((not ts or ts >= int(o["t"] * 1000) / 1000) and _said_has(x, o["text"]) for x, ts in said)]
-        if s.rewind_at:   # 点过“回到这里”：那条之后的先收起来，下一句从那里接着；还没说下一句前能撤销
+        if s.rewind_at == "__start__":
+            items = [{"who": "note", "rewind": True, "fork": s.forking, "text": s.rewind_note or "已回到开头"}]
+        elif s.rewind_at:   # 点过“回到这里”：那条之后的先收起来，下一句从那里接着；还没说下一句前能撤销
             cut = next((i for i, it in enumerate(items) if it.get("end") == s.rewind_at), None)
             if cut is not None:
                 items = items[:cut + 1] + [{"who": "note", "rewind": True, "fork": s.forking, "text": s.rewind_note or "已回到这里"}]
@@ -362,10 +433,13 @@ class ThreadsMixin:
         history = []
         for index, previous in enumerate(chain[:-1]):
             history += [{**it, "source_num": previous.num, "historical": True}
-                        for it in await self._history_for_view(previous, source, target)]
+                        for it in await visible(previous)]
             following = chain[index + 1]
             history.append({"who": "note", "text": "已接力 · 查看交接摘要", "handoff": following.relay_note})
         items = history + items
+        if chapters:
+            from ..chapters import outline
+            return web.json_response({"rows": await outline(b.cfg, chain, items)})
         previous_turn = getattr(b.runner, "last", {}).get(num)
         if not turn and previous_turn and previous_turn.request == RELAY and (previous_turn.is_error or previous_turn.interrupted):
             items.append({"who": "note", "text": "接力未完成，仍在原对话，可重试。"})
@@ -392,11 +466,16 @@ class ThreadsMixin:
             if it.get("search_hit"):
                 continue
             if it["who"] == "progress":
-                it.update(self._zh_proc(it))
+                it.update(self._zh_proc(it, claude=manual_claude))
             elif it["who"] == "claude":
-                it["text"] = self._zh_or_later(it["text"])
+                if not it.get("claude_translation"):
+                    if manual_claude and not it.get("historical"):
+                        zh = self._zh_proc(it, claude=True)
+                        it["text"] = (claude_translate.preview_prefix(it["text"]) or "正在翻译…") if zh.get("wait") else zh["text"]
+                    else:
+                        it["text"] = self._zh_or_later(it["text"])
                 if it.get("updates"):
-                    it["updates"] = [self._zh_proc(update) for update in it["updates"]]
+                    it["updates"] = [self._zh_proc(update, claude=manual_claude) for update in it["updates"]]
         for it in reversed(items):
             if it.get("before"):
                 it["before"] = self._zh_steps(it["before"])
@@ -421,6 +500,8 @@ class ThreadsMixin:
         # 选择器展示接下来要用的型号；历史轮次仍保留那轮的实际型号。
         eng = engines.get(s.engine)
         eff = s.effort or eng.default_effort or b.runner.default_effort
+        if s.engine == "claude":
+            eff = "max" if eff in ("ultra", "persistent") else eff or "medium"
         selected = (s.model or mid) if eng.pick_model else mid   # 不选型号的（GPT）显示实际用的那个
         if eng.key == "gemini":
             selected = s.model or eng.models()[1]
@@ -447,7 +528,7 @@ class ThreadsMixin:
             if cands:
                 ctx_warn = max(1, round(min(cands) * 0.8))
         usage = {"model": display_model(selected) if selected else "默认模型", "effort": EFFORT_CN.get(eff, eff or "默认"),
-                 "mkey": eng.key if eng.pick_model != "menu" else next((k for k in ("opus", "sonnet", "haiku", "fable") if k in pick.lower()), ""),
+                 "mkey": eng.key if eng.pick_model != "menu" else next((k for k in engines.MODELS if k in pick.lower()), "sonnet"),
                  "ekey": eff or "", "has_quota": eng.has_quota,
                  "emodel": (s.model or eng.models()[1]) if eng.name in (engines.CODEX.name, "gemini") else "",
                  "context": round(s.context_pct) if s.context_pct is not None else None,
@@ -455,43 +536,80 @@ class ThreadsMixin:
                  "tokens": s.context_tokens, "relay": recommendation,
                  "compacting": b.runner.compacting(num), "busy": b.runner.busy(num)}
         queue = ["压缩上下文" if j.text == COMPACT else (t[:80] or "（图片）") for j in b.runner.queued(num) for t in (j.parts or [j.text])]
-        limit = {"until": s.limit_until, "at": time.strftime("%H:%M", time.localtime(s.limit_until)), "auto": s.auto_resume} \
+        limit = {"until": s.limit_until, "at": time.strftime("%H:%M", time.localtime(s.limit_until)), "auto": s.auto_resume and s.engine != "claude"} \
             if s.limit_until > time.time() and not turn else None
-        five = None
+        claude_on = getattr(getattr(b, "cfg", None), "claude_enabled", True)
+        five = eng.limits(b.runner).get("five_hour") if claude_on and s.engine == "claude" and s.owner == "admin" else None
         can_relay_src = bool(s.claude_id or s.codex_id or s.acp_id)
         targets = b.relays.targets(s) if can_relay_src and not s.relay_to and not relaying else []
+        readonly = thread.archived(s) or (s.engine == "claude" and not claude_on)
         return web.json_response({"num": num, "name": chain[0].name, "cwd": display(Path(s.cwd)), "items": items,
                                   "live": live, "queue": queue, "awaiting": "" if turn else s.awaiting,
                                   "awaiting_kind": "" if turn else s.awaiting_kind, "decision": decision, "usage": usage,
                                   "suggested_reply": suggested_reply(last) if not relay_busy and not d and items
                                   and items[-1]["who"] == "claude" and not items[-1].get("historical") else "",
-                                  "limit": limit, "engine": s.engine, "readonly": s.engine == "claude", "ext": self._ext_data("thread_extra", s), "relay_to": s.relay_to or None,
+                                  "limit": limit, "engine": s.engine, "readonly": readonly, "ext": self._ext_data("thread_extra", s), "relay_to": s.relay_to or None,
                                   "can_relay": can_relay_src and not s.relay_to and not relay_busy and not relaying,
                                   "relay_targets": targets,
                                   "five_hour": {"pct": round(five[0] * 100), "reset": five[1] or ""} if five else None})
 
-    def _zh_or_later(self, text: str) -> str:
-        """英文的先原样给，后台译好存起来，下次刷新就是中文。"""
-        if not translate.needs_translation(text):
+    async def claude_chinese(self, text: str) -> str:
+        """进度气泡和最终归档共用同一次回译，单个等待方取消不影响其他等待方。"""
+        if not claude_translate.needs_chinese(text):
             return text
-        key = hashlib.sha1(text.encode()).hexdigest()
+        key = _zh_key(text, True)
+        cached = self._zh.get(key)
+        if cached and not translate.is_service_error(cached) and not claude_translate.untranslated(cached):
+            return cached
+
+        async def convert():
+            try:
+                result = await claude_translate.chinese(text)
+                self._zh[key] = result
+                self._zh_failed.discard(key)
+                self._trim_and_save_zh()
+                return result
+            finally:
+                self._claude_zh_tasks.pop(key, None)
+
+        if key not in self._claude_zh_tasks:
+            self._claude_zh_tasks[key] = asyncio.create_task(convert())
+        return await asyncio.shield(self._claude_zh_tasks[key])
+
+    def _trim_and_save_zh(self):
+        while len(self._zh) > ZH_CACHE_MAX:
+            self._zh.pop(next(iter(self._zh)))
+        self._zh_save_later()
+
+    def _zh_or_later(self, text: str, *, claude: bool = False) -> str:
+        """英文的先原样给，后台译好存起来，下次刷新就是中文。"""
+        if not (claude_translate.needs_chinese(text) if claude else translate.needs_translation(text)):
+            return text
+        key = _zh_key(text, claude)
+        if claude and key not in self._zh and _zh_key(text) in self._zh:
+            # 兼容旧版的过程翻译，避免升级后打开历史对话触发批量重译。
+            key = _zh_key(text)
         if key in self._zh:
-            if not translate.is_service_error(self._zh[key]):
+            if not translate.is_service_error(self._zh[key]) and not (claude and claude_translate.untranslated(self._zh[key])):
                 self._zh[key] = self._zh.pop(key)   # 用到就挪到最新，淘汰的是最久没用的
                 return self._zh[key]
             self._zh.pop(key, None)
+            key = _zh_key(text, claude)
         if key not in self._zh_busy and key not in self._zh_failed and len(self._zh_busy) < 6:
             self._zh_busy.add(key)
-            asyncio.create_task(self._translate(key, text))
+            asyncio.create_task(self._translate(key, text, claude=claude))
         return text
 
     def _zh_steps(self, entries: list[dict]) -> list[dict]:
         return [self._zh_proc(e) if e["k"] in ("think", "say") else e for e in entries]
 
-    def _zh_proc(self, e: dict) -> dict:
+    def _zh_proc(self, e: dict, *, claude: bool = False) -> dict:
         """工作过程里的一条思考 / 说明：正在译的先不给英文（网页显示“翻译中…”），译好一次出中文，读着不会突然换字。"""
-        text = self._zh_or_later(e["text"])
-        if text == e["text"] and hashlib.sha1(text.encode()).hexdigest() in self._zh_busy:
+        text = self._zh_or_later(e["text"], claude=claude)
+        key = _zh_key(text, claude)
+        if text == e["text"] and key in self._zh_busy:
+            if claude and (prefix := claude_translate.preview_prefix(text)):
+                return dict(e, text=prefix)
             return dict(e, text="", wait=True)
         return dict(e, text=text)
 
@@ -509,16 +627,16 @@ class ThreadsMixin:
                 log.warning('翻译缓存写入失败')
         asyncio.get_running_loop().call_later(ZH_SAVE_GAP, save)
 
-    async def _translate(self, key: str, text: str) -> None:
-        """后台翻译使用 GPT Luna；失败照常显示原文，不影响正文。"""
+    async def _translate(self, key: str, text: str, *, claude: bool = False) -> None:
+        """后台翻译和最终答复共享结果，失败时保留原文。"""
         try:
-            if done := await translate.to_chinese(text, purpose='translate_web'):
+            if claude:
+                await self.claude_chinese(text)
+            elif done := await translate.to_chinese(text, purpose='translate_web'):
                 self._zh[key] = done[0]
+                self._trim_and_save_zh()
             else:
                 self._zh_failed.add(key)
-            while len(self._zh) > ZH_CACHE_MAX:
-                self._zh.pop(next(iter(self._zh)))
-            self._zh_save_later()
         except Exception as exc:
             self._zh_failed.add(key)
             log.warning('网页翻译失败，保留原文：%s', type(exc).__name__)
@@ -561,7 +679,7 @@ class ThreadsMixin:
         ref = f"{request.match_info['uuid']}/{request.match_info['k']}"
         if not s or not (s.claude_id or engines.get(s.engine).history == "records"):
             raise web.HTTPNotFound()
-        if engines.get(s.engine).history == "records":   # GPT、Kimi：图是远窗收件时存下的文件，路径记在那一轮里
+        if engines.get(s.engine).history == "records" or thread.archived(s):   # GPT、Kimi：图是远窗收件时存下的文件，路径记在那一轮里
             got = await asyncio.to_thread(self._record_image, s.num, ref)
         else:
             got = await asyncio.to_thread(thread.user_image, s.claude_id, s.cwd, ref)

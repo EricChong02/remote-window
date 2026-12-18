@@ -1,4 +1,4 @@
-"""回退与分叉：退回到某条回复之前（Claude 截记录、Codex 回滚轮次并恢复文件），或从那里分出新对话。"""
+"""回退与分叉：退回到某条回复（或开头）之前（Claude 截记录、Codex/Gemini 回滚轮次并恢复文件），或从任意位置分出新对话。"""
 from __future__ import annotations
 
 import asyncio
@@ -12,6 +12,7 @@ from .. import engines, thread
 from ..sessions import Session
 
 log = logging.getLogger(__name__)
+REWIND_START = "__start__"
 
 
 class RewindMixin:
@@ -27,12 +28,23 @@ class RewindMixin:
         conn = CodexConn(s.cwd, lambda *a: None, home=home_for(s))
         try:
             await conn.start()
-            result = await conn.request("thread/read", {"threadId": s.codex_id, "includeTurns": True})
-            hits = [t["id"] for t in (result.get("thread") or {}).get("turns", [])
-                    if t.get("startedAt") and (rec.get("started") or 0) - 2 <= t["startedAt"] <= (rec.get("ended") or rec.get("started") or 0) + 2]
-            if len(hits) != 1:
-                raise ValueError("这条旧回复无法准确定位到 Codex 轮次，原对话未改动")
-            return hits[0]
+            tid = s.codex_id
+            seen = {tid}
+            while tid:
+                result = await conn.request("thread/read", {"threadId": tid, "includeTurns": True})
+                thread_obj = result.get("thread") or {}
+                hits = [t["id"] for t in thread_obj.get("turns", [])
+                        if t.get("startedAt") and (rec.get("started") or 0) - 2 <= t["startedAt"] <= (rec.get("ended") or rec.get("started") or 0) + 2]
+                if len(hits) == 1:
+                    return hits[0]
+                if len(hits) > 1:
+                    break
+                parent = thread_obj.get("forkedFromId") or ""
+                if not parent or parent in seen:
+                    break
+                seen.add(parent)
+                tid = parent
+            raise ValueError("这条旧回复无法准确定位到 Codex 轮次，原对话未改动")
         finally:
             await conn.close()
 
@@ -46,25 +58,32 @@ class RewindMixin:
         if not p:
             raise web.HTTPNotFound()
         eng = engines.get(p.engine)
-        if not eng.can_fork:
+        claude_off = p.engine == "claude" and not getattr(getattr(b, "cfg", None), "claude_enabled", True)
+        if claude_off or thread.archived(p) or not eng.can_fork:
             return web.json_response({"ok": False, "error": f"{eng.label} 的对话暂不支持分叉"})
         to = str((await request.json()).get("to") or "")
-        if eng.history == "records" and p.engine != engines.CODEX.name:   # Gemini 等 ACP：支持从头或从最新一条回复分叉
+        if eng.history == "records" and p.engine != engines.CODEX.name:   # Gemini 等 ACP：支持从任意回复或从头分叉
             records = self._records(p.num)
             ids = [r["id"] for r in records]
             if to:
-                if not p.acp_id:
-                    return web.json_response({"ok": False, "error": "这个对话还没有记录"})
-                if not ids or to != ids[-1]:
-                    return web.json_response({"ok": False, "error": f"{eng.label} 目前只支持从最新一条回复或从头分叉"})
-            kept = list(ids) if to else []
+                if to not in ids:
+                    return web.json_response({"ok": False, "error": "找不到那条回复"})
+                kept = ids[:ids.index(to) + 1]
+                # 最新回复且原会话未被回退时走原生 session/fork；更早回复走交接上下文分叉。
+                use_native = bool(p.acp_id) and not p.rewind_at and to == ids[-1]
+            else:
+                kept = []
+                use_native = False
             now = time.time()
+            note = f"从 #{p.num}「{p.name}」分叉"
+            if use_native and (p.status in ("running", "queued") or p.num in getattr(getattr(b, "runner", None), "live", {})):
+                note += "（原对话还在运行，等它跑完再发第一句）"
             s = Session(num=b.registry.reserve_num(), name=p.name[:8] + "·分叉", cwd=p.cwd, owner=p.owner, root=p.root,
                         add_dirs=list(p.add_dirs), engine=p.engine, model=p.model, effort=p.effort,
-                        acp_id=p.acp_id if to else "", codex_records=kept,
+                        acp_id=p.acp_id if use_native else "", codex_records=kept,
                         task_group=p.task_group, task_group_manual=p.task_group_manual,
                         fork_from=p.num, forking=bool(to), rewind_at=to,
-                        rewind_note=f"从 #{p.num}「{p.name}」分叉", renamed=True, titled=True, seen=now, updated=now)
+                        rewind_note=note, renamed=True, titled=True, seen=now, updated=now)
             b.registry.add(s)
             return web.json_response({"ok": True, "num": s.num, "name": s.name})
         if eng.history == "records":   # GPT：按远窗的每轮记录找轮次，下一句时 thread/fork 出新分支
@@ -76,12 +95,15 @@ class RewindMixin:
             ids = [r["id"] for r in records]
             kept = ids[:ids.index(to) + 1] if to else []
             now = time.time()
+            note = f"从 #{p.num}「{p.name}」分叉"
+            if to and (p.status in ("running", "queued") or p.num in getattr(getattr(b, "runner", None), "live", {})):
+                note += "（原对话还在运行，等它跑完再发第一句）"
             s = Session(num=b.registry.reserve_num(), name=p.name[:8] + "·分叉", cwd=p.cwd, owner=p.owner, root=p.root,
                         add_dirs=list(p.add_dirs), engine=p.engine, model=p.model, effort=p.effort,
                         codex_id=p.codex_id if to else None, codex_isolated=p.codex_isolated if to else False, codex_records=kept, codex_cut_turn=cut,
                         task_group=p.task_group, task_group_manual=p.task_group_manual,
                         fork_from=p.num, forking=bool(to), rewind_at=to,
-                        rewind_note=f"从 #{p.num}「{p.name}」分叉", renamed=True, titled=True, seen=now, updated=now)
+                        rewind_note=note, renamed=True, titled=True, seen=now, updated=now)
             b.registry.add(s)
             return web.json_response({"ok": True, "num": s.num, "name": s.name})
         if to:
@@ -92,7 +114,7 @@ class RewindMixin:
                 return web.json_response({"ok": False, "error": "找不到那条回复了（可能在压缩之前）"})
         now = time.time()
         s = Session(num=b.registry.reserve_num(), name=(p.name[:8] + "·分叉"), cwd=p.cwd, add_dirs=list(p.add_dirs),
-                    owner=p.owner, root=p.root, claude_id=p.claude_id if to else None, model=p.model, effort=p.effort, renamed=True, titled=True,
+                    owner=p.owner, root=p.root, engine=p.engine, claude_id=p.claude_id if to else None, model=p.model, effort=p.effort, renamed=True, titled=True,
                     task_group=p.task_group, task_group_manual=p.task_group_manual,
                     worked=p.worked, seen=now, updated=now, fork_from=p.num, forking=bool(to), rewind_at=to,
                     rewind_note=f"从 #{p.num}「{p.name}」分叉")
@@ -105,8 +127,8 @@ class RewindMixin:
             return await self._api_rewind_locked(request)
 
     async def _api_rewind_locked(self, request: web.Request) -> web.Response:
-        """回到某条回复：之后的对话收起，下一句从那条接着说；可选把之后改过的文件也退回去。
-        {"to": 那条回复的记录编号, "files": 要不要退文件} 或 {"cancel": true} 撤销（还没说下一句前）。
+        """回到某条回复（或第一句之前）：之后的对话收起，下一句从那里接着说；可选把之后改过的文件也退回去。
+        {"to": 那条回复的记录编号或空串, "files": 要不要退文件} 或 {"cancel": true} 撤销（还没说下一句前）。
         正在做就先停下；排着的话一并撤掉（它们是接着后面说的）。"""
         if not self._same_origin(request):
             raise web.HTTPForbidden()
@@ -115,7 +137,8 @@ class RewindMixin:
         if not s:
             raise web.HTTPNotFound()
         eng = engines.get(s.engine)
-        if not eng.can_rewind:
+        claude_off = s.engine == "claude" and not getattr(getattr(b, "cfg", None), "claude_enabled", True)
+        if claude_off or thread.archived(s) or not eng.can_rewind:
             return web.json_response({"ok": False, "error": f"{eng.label} 的对话暂不支持回退"})
         data = await request.json()
         if data.get("cancel"):
@@ -138,22 +161,26 @@ class RewindMixin:
             self._threads.pop(s.num, None)
             b.registry.save()
             return web.json_response({"ok": True})
-        if eng.history == "records":   # GPT：截记录、切分支、按快照退文件
+        if eng.history == "records":   # GPT / Gemini：截记录、切分支、按快照退文件
             return await self._rewind_codex(s, data)
         if not s.claude_id:
             return web.json_response({"ok": False, "error": "这个对话还没有记录"})
         to = str(data.get("to") or "")
+        getattr(b, "_claude_sends", {}).pop(s.num, None)
         while b.runner.unqueue_last(s.num):
             pass
-        if s.num in b.runner.turns:
+        if s.num in b.runner.turns or s.num in getattr(b.runner, "waiting", ()):
             await b.runner.stop(s.num)
             for _ in range(120):
-                if s.num not in b.runner.turns:
+                if s.num not in b.runner.turns and s.num not in getattr(b.runner, "waiting", ()):
                     break
                 await asyncio.sleep(0.5)
+            else:
+                return web.json_response({"ok": False, "error": "上一轮尚未停止，请稍后再试"})
         b.outgoing.pop(s.num, None)
         items = thread.history(await asyncio.to_thread(thread.full_messages, s.claude_id, s.cwd), limit=100000)
-        k = next((i for i, it in enumerate(items) if it.get("end") == to), None)
+        self._restore_claude_inputs(s, items, self._records(s.num))
+        k = next((i for i, it in enumerate(items) if it.get("end") == to), None) if to else -1
         if k is None:
             return web.json_response({"ok": False, "error": "找不到那条回复了（可能在压缩之前）"})
         later = [it for it in items[k + 1:] if it["who"] == "you"]
@@ -163,8 +190,8 @@ class RewindMixin:
         if data.get("files"):
             why = await engines.get(s.engine).rewind_files(s, later[0]["uuid"])
             note += " · " + (why or "文件已退回")
-        s.rewind_at, s.rewind_note = to, note
-        kept = items[k]["text"]
+        s.rewind_at, s.rewind_note = to or REWIND_START, note
+        kept = items[k]["text"] if to else ""
         from ..intent import asks_user, awaiting_kind
         s.awaiting = asks_user(kept)
         s.awaiting_kind = awaiting_kind(kept) if s.awaiting else ""
@@ -185,15 +212,17 @@ class RewindMixin:
     async def _rewind_codex(self, s, data: dict) -> web.Response:
         b = self.bridge
         to = str(data.get("to") or "")
+        to_start = not to
         cut = ""
-        if s.engine == engines.CODEX.name:
-            try:
-                cut = await self._codex_target(s, to)
-            except (ValueError, RuntimeError) as e:
-                return web.json_response({"ok": False, "error": str(e)})
-        else:
-            if not s.acp_id or not any(r["id"] == to for r in self._records(s.num)):
-                return web.json_response({"ok": False, "error": "找不到那条回复，原对话未改动"})
+        if not to_start:
+            if s.engine == engines.CODEX.name:
+                try:
+                    cut = await self._codex_target(s, to)
+                except (ValueError, RuntimeError) as e:
+                    return web.json_response({"ok": False, "error": str(e)})
+            else:
+                if not any(r["id"] == to for r in self._records(s.num)):
+                    return web.json_response({"ok": False, "error": "找不到那条回复，原对话未改动"})
         while b.runner.unqueue_last(s.num):
             pass
         if b.runner.busy(s.num):
@@ -205,14 +234,20 @@ class RewindMixin:
             if b.runner.busy(s.num):
                 return web.json_response({"ok": False, "error": "对话还没有停下，请稍后再回退"})
         items = self._codex_history(s.num)
-        k = next((i for i, it in enumerate(items) if it.get("end") == to), None)
-        if k is None:
-            return web.json_response({"ok": False, "error": "找不到那条回复，原对话未改动"})
-        later = [it for it in items[k + 1:] if it["who"] == "you"]
-        if not later:
-            return web.json_response({"ok": False, "error": "这已经是最新的一条了"})
+        if to_start:
+            k = -1
+            later = [it for it in items if it["who"] == "you"]
+            if not later:
+                return web.json_response({"ok": False, "error": "这个对话还没有可回退的消息"})
+        else:
+            k = next((i for i, it in enumerate(items) if it.get("end") == to), None)
+            if k is None:
+                return web.json_response({"ok": False, "error": "找不到那条回复，原对话未改动"})
+            later = [it for it in items[k + 1:] if it["who"] == "you"]
+            if not later:
+                return web.json_response({"ok": False, "error": "这已经是最新的一条了"})
         ids = [r["id"] for r in self._records(s.num)]
-        removed = ids[ids.index(to) + 1:]
+        removed = list(ids) if to_start else ids[ids.index(to) + 1:]
         # 停止后报告可能还在翻译、存档，提前收起它，防止晚到的记录重新出现。
         last = b.runner.last.get(s.num)
         if last:
@@ -240,8 +275,20 @@ class RewindMixin:
         s.codex_pending_hidden.extend(x for x in removed if x not in s.codex_pending_hidden)
         s.codex_hidden.extend(x for x in removed if x not in s.codex_hidden)
         s.codex_cut_turn = cut
-        s.rewind_at, s.rewind_note = to, f"已回到这里 · 收起 {len(later)} 轮" + (" · 文件已恢复" if data.get("files") else "")
-        s.awaiting = s.awaiting_kind = ""
+        if s.engine != engines.CODEX.name and s.forking:
+            # 已回退到早于原生分叉点的位置，取消原生 tail fork，改走交接上下文分叉。
+            s.forking = False
+            s.acp_id = ""
+        s.rewind_at = REWIND_START if to_start else to
+        head_label = "已回到开头" if to_start else "已回到这里"
+        s.rewind_note = f"{head_label} · 收起 {len(later)} 轮" + (" · 文件已恢复" if data.get("files") else "")
+        if to_start:
+            s.awaiting = s.awaiting_kind = ""
+        else:
+            kept_text = items[k].get("text") or ""
+            from ..intent import asks_user, awaiting_kind
+            s.awaiting = asks_user(kept_text)
+            s.awaiting_kind = awaiting_kind(kept_text) if s.awaiting else ""
         s.limit_until = 0.0
         b.outgoing.pop(s.num, None)
         b.registry.save()

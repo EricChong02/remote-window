@@ -10,7 +10,7 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from . import engines, split, thread
+from . import engines, quota, split, thread
 from .sessions import Job
 
 if TYPE_CHECKING:
@@ -157,21 +157,35 @@ class Relays:
 
     # ---------- 能换到哪 ----------
     def capped(self, s) -> bool:
-        if engines.get(s.engine) is engines.CLAUDE:
-            return True
         fam = split.family(pick_of(s) or "gpt")
+        if fam == "claude":
+            return s.limit_until > time.time() or self._claude_level(pick_of(s)) == "撞线"
         return s.limit_until > time.time() or self.b.quota_levels.get(fam) == "撞线"
 
+    def _claude_level(self, pick: str) -> str:
+        limits = quota.unexpired(getattr(self.b.runner, "limits", {}))
+        if any(t.engine == "claude" and t.limit_until > time.time() and (not t.limit_model or t.limit_model == pick)
+               for t in self.b.registry.sessions.values() if t.owner == "admin"):
+            return "撞线"
+        scoped = limits.get(f"seven_day_{pick}")
+        shared = quota.level(limits)
+        if not scoped:
+            return shared
+        return max(shared, quota.window("seven_day", scoped)["level"], key=quota.rank)
+
     def targets(self, s) -> list[dict]:
-        """除了原样接力，还能换到哪（网页按钮用）：[{to, label, level}]。Claude 已下线，只在 GPT / Gemini 间互换，旧 Claude 对话可接力到 GPT 或 Gemini。"""
+        """除了原样接力，还能换到哪（网页按钮用）：[{to, label, level}]。"""
         cur = pick_of(s)
         fam = split.family(cur or "gpt")
-        cands = ["gpt", "gemini"] if fam == engines.CLAUDE.key else ([k for k in ("gpt", "gemini") if k != fam])
+        cands = [k for k in ("gpt", "gemini") if k != fam]
+        archived = thread.archived(s)
+        if getattr(getattr(self.b, "cfg", None), "claude_enabled", True):
+            cands.extend(k for k in engines.MODELS if archived or k != cur)
         capped, paths = self.capped(s), [s.cwd, *s.add_dirs]
         out = []
         for to in cands:
-            lv = self.b.quota_levels.get(split.family(to), "充足")
-            if split.usable(to, paths, bool(s.root), self.b.cfg) or lv == "撞线" or (capped and split.family(to) == fam):
+            lv = self._claude_level(to) if to in engines.MODELS else self.b.quota_levels.get(split.family(to), "充足")
+            if split.usable(to, paths, bool(s.root), self.b.cfg) or lv == "撞线" or (capped and fam != "claude" and split.family(to) == fam):
                 continue
             out.append({"to": to, "label": pick_label(to), "level": lv})
         return out
@@ -187,8 +201,10 @@ class Relays:
             return ""
         if self.b.runner.busy(s.num):
             return "正在回答或还有排队消息，请等回答结束后再接力。"
-        if engines.get(s.engine) is engines.CLAUDE and not to:
-            return "本机已卸载 Claude，请选择换到 GPT 或 Gemini 接力。"
+        if thread.archived(s) and not to:
+            return "这段对话只剩归档，请选择接力模型。"
+        if not getattr(getattr(self.b, "cfg", None), "claude_enabled", True) and s.engine == "claude" and not to:
+            return "Claude 已下线，请选择 GPT 或 Gemini 接力。"
         if to and to not in {t["to"] for t in self.targets(s)}:
             return f"现在换不了 {pick_label(to)}（没装、不能用，或那家额度也用完了）。"
         if not to and self.capped(s):
@@ -209,8 +225,9 @@ class Relays:
         if num in self.writing:
             return "正在写交接说明，写完自动开新对话。"
         self._remember_question(s)
-        if self.capped(s):
-            new = await self.open(s, await self._handoff(s), to=to, why="limit", mechanical=True)
+        if self.capped(s) or s.engine == "claude":
+            why = "limit" if self.capped(s) else "switch" if to else "long"
+            new = await self.open(s, await self._handoff(s), to=to, why=why, mechanical=True)
             if go:
                 await self._go(new, via)
             return f"已接力到 #{new.num}" + (f"（{pick_label(to)}）" if to else "") + ("，接着做了。" if go else "。")
@@ -260,17 +277,20 @@ class Relays:
         engine, model, effort = p.engine, p.model, p.effort
         if to:
             alt = engines.engine_of(to)
-            engine, model = alt or engines.CODEX.name, None
+            engine, model = alt or engines.CLAUDE.name, None if alt else engines.MODELS[to]
             if split.family(to) != split.family(pick_of(p) or "gpt"):
                 effort = None   # 两家的深度不通用，用新那家的默认
         frm = pick_label(pick_of(p)) if pick_of(p) else engines.get(p.engine).label
         head = HEAD.format(why=WHY[why].format(to=pick_label(to), frm=f"（{frm}）"),
-                           what="远窗按那边的记录整理的交接材料（那边额度用完了，没法自己写）" if mechanical else "那边写的交接说明")
+                           what="远窗按那边的记录整理的交接材料" if mechanical else "那边写的交接说明")
         s = Session(num=self.b.registry.reserve_num(), name=p.name, cwd=p.cwd, add_dirs=list(p.add_dirs),
                     owner=p.owner, root=p.root, engine=engine, model=model, effort=effort, pinned=p.pinned, ext=copy.deepcopy(p.ext),
                     task_group=p.task_group, task_group_manual=p.task_group_manual,
                     renamed=True, titled=True, worked=p.worked, seen=now, updated=now, relay_from=p.num, relay_note=note,
                     unsent=f"{head}{TAIL}\n\n{note}\n\n---\n用户这次说：")
+        if engine == "claude":
+            # 用户主动接力时只附上参考资料，不附加接力指令。
+            s.unsent = f"【参考资料】\n{note}" if note else ""
         pending = p.relay_pending or {}
         s.relay_pending = copy.deepcopy(pending)
         s.awaiting = pending.get("awaiting", p.awaiting)

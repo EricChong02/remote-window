@@ -13,8 +13,17 @@ const isSinglePane = () => matchMedia('(max-width:820px), (pointer:coarse) and (
   || (document.documentElement.classList.contains('ipad') && innerWidth < 1000);
 let navAnimTimer = 0, navAnimating = false, sideDeferred = false, eventsDeferred = false, threadDeferred = null, skipNextPopAnim = false;
 function syncSideSelection(num) {
+  let found = false;
   document.querySelectorAll('#list .item.sel').forEach(el => { if (+el.dataset.n !== num) el.classList.remove('sel'); });
-  if (num) document.querySelector(`#list .item[data-n="${num}"]`)?.classList.add('sel');
+  if (num) {
+    const target = document.querySelector(`#list .item[data-n="${num}"]`);
+    if (target) {
+      target.classList.add('sel');
+      target.classList.remove('unread');
+      found = true;
+    }
+  }
+  return found;
 }
 function beginNavAnim(ms = 340) {
   if (!isSinglePane() || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
@@ -58,6 +67,7 @@ function wireFeedScroll(feed, initialTop) {
     if (dock.classList.contains('slim') !== wantSlim) dock.classList.toggle('slim', wantSlim);
   };
   const updateJump = () => {
+    turns.update();
     const on = !stick && (feed.scrollHeight - feed.clientHeight > 4 || !!processReading());
     if (jump.classList.contains('on') !== on) jump.classList.toggle('on', on);
     fitDock();
@@ -142,7 +152,9 @@ function wireFeedScroll(feed, initialTop) {
     releaseDock();
     if (feed.scrollTop > 0 && ['ArrowUp', 'PageUp', 'Home'].includes(e.key)) pause();
   });
+  const turns = turnNavigator(feed, col, jump, setTop, () => reading);
   jump.onclick = () => {
+    turns.reset();
     dockHeld = false;
     col.querySelectorAll('.live .plist').forEach(el => { delete el.dataset.reading; el.scrollTop = el.scrollHeight; });
     stick = true;
@@ -160,7 +172,10 @@ function wireFeedScroll(feed, initialTop) {
     box.addEventListener('click', () => { if (dock?.classList.contains('slim')) ta.focus(); });
   }
   setTop(initialTop);
-  return {sync, restore, setTop, pause, resumeAtEnd};
+  const retarget = (from, to) => {
+    if (reading && reading.key === from) reading.key = to;
+  };
+  return {turns, sync, restore, setTop, pause, resumeAtEnd, retarget};
 }
 
 function followRelay(num) {
@@ -207,7 +222,7 @@ function openSession(num, fromPop, view, hit = null, instant = false) {
   const main = $('#main'), ek = engKey(s.engine);
   if (ek) main.dataset.engine = ek; else delete main.dataset.engine;
   main.innerHTML = `<div class="head"><button class="icon-btn back" id="back" aria-label="打开侧栏">${ICON.drawer}</button>
-      <div class="head-mid"><span class="mpw" id="mpw"></span><span id="hst" hidden></span></div><div class="head-right"><button class="icon-btn head-new" id="headNew" title="新对话" aria-label="新对话">${ICON.compose}</button><span id="usageBox"></span><span id="headActs"></span></div></div>
+      <div class="head-mid"><span class="mpw" id="mpw"></span><span id="hst" hidden></span></div><div class="head-right"><button class="icon-btn head-new" id="headNew" title="新对话" aria-label="新对话">${ICON.compose}</button><button hidden class="icon-btn head-new" id="turnToggle" aria-label="翻阅提问" title="翻阅提问与目录" aria-controls="turnBar" aria-expanded="false">${ICON.list}</button><span id="usageBox"></span><span id="headActs"></span></div></div>
     <div class="feed" id="feed"><div class="col" id="col"><div class="note">读取中…</div></div></div>
     ${composerHTML('说点什么…')}`;
   $('#back').onclick = () => openDrawer();
@@ -230,7 +245,8 @@ function openSession(num, fromPop, view, hit = null, instant = false) {
   setComposerLive(num, false, false);
   wireComposer((text, attachments) => ({num, text, ...attachments}), (text, imgs) => { const p = {text, imgs, t: Date.now(), base: saidBase(num, text)}; (pending[num] ||= []).push(p); return p; });
   if (view && view.draft && $('#ta')) { $('#ta').value = view.draft; $('#ta').oninput(); }
-  if (single && !wasIn) syncSideSelection(num); else renderSide();
+  if (syncSideSelection(num)) { /* 列表已有该项，原地切换选中态，避免重建列表导致滚动跳回顶部 */ }
+  else if (!(single && !wasIn)) renderSide();
   updateDrawerBadge();
   headStatus(); if (!view && !hit) showCached(num);
   scheduleConnectEvents();
@@ -300,174 +316,301 @@ function goList(instant = false) {
   setTimeout(connectEvents);
 }
 
-// 手机 / 窄屏 Push 侧边抽屉双向 1:1 跟手拖拽（对标 ChatGPT iOS）
+// 手机 / 窄屏 Push 侧边抽屉双向 1:1 跟手拖拽（对标 ChatGPT iOS，纯 GPU 合成 + 速度感知 + 随时可打断）
 (() => {
   const app = $('#app'), main = $('#main'), side = $('.side'), scrim = $('#sideScrim'), cover = $('#drawerCover');
   if (!app || !main || !side) return;
-  let mode = '', tracking = false, dragging = false, startX = 0, startY = 0, lastX = 0, lastT = 0, vx = 0, dw = 320, finishing = false;
+  let mode = '', tracking = false, dragging = false, finishing = false;
+  let startX = 0, startY = 0, dragBaseX = 0, baseP = 0, lastX = 0, lastT = 0, vx = 0, dw = 320;
+  let rafId = 0, pendingP = 0, settleTimer = 0, settleHandler = null;
+  const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
   const drawerW = () => Math.max(1, side.getBoundingClientRect().width || Math.min((app.clientWidth || innerWidth) * 0.82, 336));
+  const currentMainX = () => {
+    const tr = getComputedStyle(main).transform;
+    if (!tr || tr === 'none') return app.classList.contains('in') ? 0 : drawerW();
+    try { return new DOMMatrixReadOnly(tr).m41 || 0; } catch (_) {
+      const m = tr.match(/matrix\([^,]+,[^,]+,[^,]+,[^,]+,\s*([^,]+)/);
+      return m ? parseFloat(m[1]) || 0 : 0;
+    }
+  };
   const blocked = t => !!document.querySelector('.lightbox,.amenu,.sheet,.mmenu,.wmenu')
     || !!t?.closest?.('.mp-rail,input[type="range"]');
-  const canScrollLeft = el => {
-    for (let p = el; p && p !== main; p = p.parentElement) {
-      if (p.scrollLeft > 0 && p.scrollWidth > p.clientWidth + 1) return true;
+  const canScrollX = (el, dir) => {
+    for (let p = el; p && p !== main && p !== side; p = p.parentElement) {
+      if (p.scrollWidth <= p.clientWidth + 1) continue;
+      if (dir > 0 && p.scrollLeft > 0) return true;
+      if (dir < 0 && p.scrollLeft + p.clientWidth < p.scrollWidth - 1) return true;
     }
     return false;
   };
+  const cancelSettle = () => {
+    if (settleTimer) { clearTimeout(settleTimer); settleTimer = 0; }
+    if (settleHandler) { main.removeEventListener('transitionend', settleHandler); settleHandler = null; }
+    finishing = false;
+  };
   const clearInline = () => {
-    main.style.transform = ''; main.style.transition = ''; main.style.borderRadius = ''; main.style.boxShadow = '';
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
+    main.style.transform = ''; main.style.transition = '';
     side.style.transform = ''; side.style.transition = '';
     if (scrim) { scrim.style.opacity = ''; scrim.style.transition = ''; }
-    if (cover) { cover.style.transform = ''; cover.style.transition = ''; }
+    if (cover) { cover.style.transform = ''; cover.style.transition = ''; cover.style.opacity = ''; }
     app.classList.remove('nav-dragging');
   };
-  const applyProgress = p => {
+  // 全程仅操作纯 GPU 属性 transform / opacity，绝不触碰 border-radius 或 box-shadow 避免掉帧
+  const paintProgress = p => {
     const x = p * dw;
-    main.style.transform = `translate3d(${x.toFixed(1)}px,0,0)`;
-    main.style.borderRadius = `${(22 * p).toFixed(1)}px 0 0 ${(22 * p).toFixed(1)}px`;
-    side.style.transform = `translate3d(${(-18 * (1 - p)).toFixed(3)}%,0,0)`;
-    if (scrim) scrim.style.opacity = String((1 - p).toFixed(3));
-    if (cover) cover.style.transform = `translate3d(${x.toFixed(1)}px,0,0)`;
+    main.style.transform = `translate3d(${x.toFixed(2)}px,0,0)`;
+    side.style.transform = `translate3d(${(-14 * (1 - p)).toFixed(3)}%,0,0)`;
+    if (scrim) scrim.style.opacity = (1 - p).toFixed(3);
+    if (cover) {
+      cover.style.transform = `translate3d(${x.toFixed(2)}px,0,0)`;
+      cover.style.opacity = p.toFixed(3);
+    }
   };
-  const settle = (open, p) => {
+  const scheduleProgress = p => {
+    pendingP = p;
+    if (rafId) return;
+    rafId = requestAnimationFrame(() => { rafId = 0; paintProgress(pendingP); });
+  };
+  const freezeAtCurrent = () => {
+    cancelSettle();
+    endNavAnim();
+    dw = drawerW();
+    const pNow = clamp01(currentMainX() / dw);
+    app.classList.add('nav-dragging');
+    main.style.transition = 'none';
+    side.style.transition = 'none';
+    if (scrim) scrim.style.transition = 'none';
+    if (cover) cover.style.transition = 'none';
+    paintProgress(pNow);
+    return pNow;
+  };
+  const settle = (open, p, vel = 0) => {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     const dist = open ? 1 - p : p;
-    const ms = Math.max(130, Math.min(240, Math.round(dist * 260)));
-    const curve = `${ms}ms cubic-bezier(.32,.72,0,1)`;
+    const speed = Math.abs(vel);
+    const ms = speed > 0.45
+      ? Math.max(150, Math.min(220, Math.round((dist * dw) / Math.max(0.95, speed) * 0.72 + 85)))
+      : Math.max(185, Math.min(300, Math.round(185 + dist * 115)));
+    const curve = `${ms}ms cubic-bezier(.22,1,.36,1)`;
     finishing = true;
-    main.style.transition = `transform ${curve}, border-radius ${curve}`;
+    main.style.transition = `transform ${curve}`;
     side.style.transition = `transform ${curve}`;
     if (scrim) scrim.style.transition = `opacity ${curve}`;
-    if (cover) cover.style.transition = `transform ${curve}`;
-    applyProgress(open ? 1 : 0);
+    if (cover) cover.style.transition = `transform ${curve}, opacity ${curve}`;
+    paintProgress(open ? 1 : 0);
     let done = false;
     const cleanup = () => {
-      if (done) return; done = true; finishing = false;
+      if (done) return; done = true;
+      cancelSettle();
       app.classList.add('nav-instant');
       if (open) openDrawer(true); else closeDrawer(true);
       clearInline();
-      void app.offsetWidth;
-      app.classList.remove('nav-instant');
+      requestAnimationFrame(() => app.classList.remove('nav-instant'));
     };
-    main.addEventListener('transitionend', e => { if (e.target === main && e.propertyName === 'transform') cleanup(); }, {once: true});
-    setTimeout(cleanup, ms + 60);
+    settleHandler = e => { if (e.target === main && e.propertyName === 'transform') cleanup(); };
+    main.addEventListener('transitionend', settleHandler);
+    settleTimer = setTimeout(cleanup, ms + 50);
   };
+  const trackVelocity = x => {
+    const now = performance.now(), dt = now - lastT;
+    if (dt > 0 && dt < 90) {
+      const inst = (x - lastX) / dt;
+      vx = vx * 0.55 + inst * 0.45;
+    } else if (dt >= 90) {
+      vx = 0;
+    }
+    lastX = x; lastT = now;
+  };
+  const effectiveVx = () => (performance.now() - lastT > 95 ? 0 : vx);
 
-  // 手势 A：在主视图向右滑拉出侧边抽屉（左半区及中部皆可单手轻松触发，避开横向滚动区域）
+  // 手势 A：在主视图向右滑拉出侧边抽屉（支持动画中途打断无缝接管，0px 零跳变起步）
   main.addEventListener('touchstart', e => {
-    if (finishing || !isSinglePane() || !app.classList.contains('in') || e.touches.length !== 1) return;
+    if (!isSinglePane() || e.touches.length !== 1) return;
+    const isOpenOrMoving = !app.classList.contains('in') || finishing || navAnimating;
+    if (!app.classList.contains('in') && !finishing && !navAnimating) return;
     const t = e.touches[0], vw = app.clientWidth || innerWidth;
-    if (t.clientX > vw * 0.72 || blocked(e.target) || canScrollLeft(e.target)) return;
+    if (!isOpenOrMoving && (t.clientX > vw * 0.75 || blocked(e.target) || canScrollX(e.target, 1))) return;
+    if (blocked(e.target)) return;
     mode = 'open'; tracking = true; dragging = false;
-    startX = lastX = t.clientX; startY = t.clientY; lastT = performance.now(); vx = 0;
+    startX = lastX = dragBaseX = t.clientX; startY = t.clientY; lastT = performance.now(); vx = 0;
     dw = drawerW();
+    baseP = finishing || navAnimating ? clamp01(currentMainX() / dw) : 0;
   }, {passive: true});
   main.addEventListener('touchmove', e => {
     if (!tracking || mode !== 'open') return;
-    if (e.touches.length !== 1) { tracking = false; if (dragging) { dragging = false; clearInline(); } return; }
+    if (e.touches.length !== 1) { tracking = false; if (dragging) { dragging = false; settle(pendingP >= 0.5, pendingP, 0); } return; }
     const t = e.touches[0], dx = t.clientX - startX, dy = t.clientY - startY;
     if (!dragging) {
       if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) { tracking = false; return; }
-      if (dx > 10 && dx > Math.abs(dy) * 1.4) {
+      if (dx > 8 && dx > Math.abs(dy) * 1.35) {
         dragging = true;
         const ae = document.activeElement; if (ae && main.contains(ae)) ae.blur();
-        endNavAnim();
-        app.classList.add('nav-dragging');
+        baseP = freezeAtCurrent();
+        dragBaseX = t.clientX;
+        lastX = t.clientX; lastT = performance.now(); vx = 0;
       } else return;
     }
     if (e.cancelable) e.preventDefault();
-    const now = performance.now(), dt = Math.max(1, now - lastT);
-    vx = (t.clientX - lastX) / dt;
-    lastX = t.clientX; lastT = now;
-    const p = Math.max(0, Math.min(1, dx / dw));
-    applyProgress(p);
+    trackVelocity(t.clientX);
+    const p = clamp01(baseP + (t.clientX - dragBaseX) / dw);
+    scheduleProgress(p);
   }, {passive: false});
   const finishOpen = cancelled => {
     if (!tracking || mode !== 'open') return;
     tracking = false;
     if (!dragging) return;
     dragging = false;
-    const dx = Math.max(0, lastX - startX), p = Math.max(0, Math.min(1, dx / dw));
-    const commit = !cancelled && (p >= 0.28 || (dx > 32 && vx > 0.32));
-    settle(commit, p);
+    const p = clamp01(baseP + (lastX - dragBaseX) / dw), vel = effectiveVx();
+    const commit = !cancelled && (p >= 0.30 || (p > 0.06 && vel > 0.28));
+    settle(commit, p, vel);
   };
   main.addEventListener('touchend', () => finishOpen(false), {passive: true});
   main.addEventListener('touchcancel', () => finishOpen(true), {passive: true});
 
-  // 手势 B：点击右侧露出的主画布边缘立即收起抽屉；向左滑 1:1 跟手收起抽屉
+  // 手势 B：点击右侧露出画布立即收起；在露边或侧栏任意区域（含对话列表，仅避开横向分类条与输入框）向左滑 1:1 跟手拉回对话页
+  let coverMoved = false;
+  const beginCloseTouch = (e, fromSide) => {
+    if (!isSinglePane() || e.touches.length !== 1) return;
+    if (app.classList.contains('in') && !finishing && !navAnimating) return;
+    if (fromSide && (e.target.closest('.pchips,input,textarea') || blocked(e.target))) return;
+    if (!fromSide) coverMoved = false;
+    const t = e.touches[0];
+    mode = 'close'; tracking = true; dragging = false;
+    startX = lastX = dragBaseX = t.clientX; startY = t.clientY; lastT = performance.now(); vx = 0;
+    dw = drawerW();
+    baseP = finishing || navAnimating ? clamp01(currentMainX() / dw) : 1;
+  };
+  const moveCloseTouch = (e, fromSide) => {
+    if (!tracking || mode !== 'close') return;
+    if (e.touches.length !== 1) { tracking = false; if (dragging) { dragging = false; settle(pendingP >= 0.5, pendingP, 0); } return; }
+    const t = e.touches[0], dx = t.clientX - startX, dy = t.clientY - startY;
+    if (!fromSide && Math.hypot(dx, dy) > 6) coverMoved = true;
+    if (!dragging) {
+      if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) { tracking = false; return; }
+      if (dx < -8 && Math.abs(dx) > Math.abs(dy) * 1.25) {
+        dragging = true;
+        const ae = document.activeElement; if (ae && side.contains(ae)) ae.blur();
+        baseP = freezeAtCurrent();
+        dragBaseX = t.clientX;
+        lastX = t.clientX; lastT = performance.now(); vx = 0;
+      } else return;
+    }
+    if (e.cancelable) e.preventDefault();
+    trackVelocity(t.clientX);
+    const p = clamp01(baseP + (t.clientX - dragBaseX) / dw);
+    scheduleProgress(p);
+  };
+  const finishClose = cancelled => {
+    if (!tracking || mode !== 'close') return;
+    tracking = false;
+    if (!dragging) return;
+    dragging = false;
+    const p = clamp01(baseP + (lastX - dragBaseX) / dw), vel = effectiveVx();
+    const commitClose = !cancelled && (p <= 0.70 || (p < 0.94 && vel < -0.28));
+    settle(!commitClose, p, vel);
+  };
   if (cover) {
-    let moved = false;
     cover.addEventListener('click', () => {
-      if (moved || finishing || !isSinglePane() || app.classList.contains('in')) return;
+      if (coverMoved || finishing || !isSinglePane() || app.classList.contains('in')) return;
       closeDrawer();
     });
-    cover.addEventListener('touchstart', e => {
-      moved = false;
-      if (finishing || !isSinglePane() || app.classList.contains('in') || e.touches.length !== 1) return;
-      const t = e.touches[0];
-      mode = 'close'; tracking = true; dragging = false;
-      startX = lastX = t.clientX; startY = t.clientY; lastT = performance.now(); vx = 0;
-      dw = drawerW();
-    }, {passive: true});
-    cover.addEventListener('touchmove', e => {
-      if (!tracking || mode !== 'close') return;
-      if (e.touches.length !== 1) { tracking = false; if (dragging) { dragging = false; clearInline(); } return; }
-      const t = e.touches[0], dx = t.clientX - startX, dy = t.clientY - startY;
-      if (Math.hypot(dx, dy) > 6) moved = true;
-      if (!dragging) {
-        if (Math.abs(dy) > 10 && Math.abs(dy) >= Math.abs(dx)) { tracking = false; return; }
-        if (dx < -8 && Math.abs(dx) > Math.abs(dy) * 1.2) {
-          dragging = true;
-          const ae = document.activeElement; if (ae && side.contains(ae)) ae.blur();
-          endNavAnim();
-          app.classList.add('nav-dragging');
-        } else return;
-      }
-      if (e.cancelable) e.preventDefault();
-      const now = performance.now(), dt = Math.max(1, now - lastT);
-      vx = (t.clientX - lastX) / dt;
-      lastX = t.clientX; lastT = now;
-      const p = Math.max(0, Math.min(1, 1 + dx / dw));
-      applyProgress(p);
-    }, {passive: false});
-    const finishClose = cancelled => {
-      if (!tracking || mode !== 'close') return;
-      tracking = false;
-      if (!dragging) return;
-      dragging = false;
-      const dx = Math.min(0, lastX - startX), p = Math.max(0, Math.min(1, 1 + dx / dw));
-      const commitClose = !cancelled && (p <= 0.72 || (-dx > 28 && vx < -0.32));
-      settle(!commitClose, p);
-    };
+    cover.addEventListener('touchstart', e => beginCloseTouch(e, false), {passive: true});
+    cover.addEventListener('touchmove', e => moveCloseTouch(e, false), {passive: false});
     cover.addEventListener('touchend', () => finishClose(false), {passive: true});
     cover.addEventListener('touchcancel', () => finishClose(true), {passive: true});
   }
+  side.addEventListener('touchstart', e => beginCloseTouch(e, true), {passive: true});
+  side.addEventListener('touchmove', e => moveCloseTouch(e, true), {passive: false});
+  side.addEventListener('touchend', () => finishClose(false), {passive: true});
+  side.addEventListener('touchcancel', () => finishClose(true), {passive: true});
 })();
 // 实时推送：Mac 那边一有变化就推过来（列表 s、这个对话 t、正在写的回复 p、正在想的思路 th），不再每几秒问一次
 let es = null, esNum = -1, esOk = false, lastPoll = 0, partialText = '', partialThought = '', partialThoughtWait = false, partialOpen = false;
 const pushOn = () => 'Notification' in window && Notification.permission === 'granted';
-function connectEvents() {
+// 只用任务事件计算最近活动。连接保活单独计时，不能把静默任务显示成刚有进展。
+let activity = null, heartbeatAt = 0;
+// 正常切回前台或切对话的短暂重连在 3.5 秒内静默完成；真连不上超过阈值才如实显示重连提示。
+const RECONNECT_GRACE_MS = 3500;
+let reconnUiTimer = 0, reconnRetryTimer = 0, reconnBackoff = 0, lastResumeFetch = 0;
+function clearReconnectUi() {
+  if (reconnUiTimer) { clearTimeout(reconnUiTimer); reconnUiTimer = 0; }
+  document.documentElement.classList.remove('stream-reconnecting');
+}
+function scheduleReconnectUi(immediate = false) {
+  if (document.hidden) return;
+  if (immediate) {
+    if (reconnUiTimer) { clearTimeout(reconnUiTimer); reconnUiTimer = 0; }
+    if (!esOk) {
+      document.documentElement.classList.add('stream-reconnecting');
+      setConn(navigator.onLine === false ? 'off' : 'wait');
+    }
+    return;
+  }
+  if (reconnUiTimer || document.documentElement.classList.contains('stream-reconnecting')) return;
+  reconnUiTimer = setTimeout(() => {
+    reconnUiTimer = 0;
+    if (!esOk && !document.hidden) {
+      document.documentElement.classList.add('stream-reconnecting');
+      setConn(navigator.onLine === false ? 'off' : 'wait');
+    }
+  }, RECONNECT_GRACE_MS);
+}
+function pauseEvents() {
+  if (reconnRetryTimer) { clearTimeout(reconnRetryTimer); reconnRetryTimer = 0; }
+  clearReconnectUi();
+  if (es) { es.close(); es = null; }
+  esOk = false;
+  heartbeatAt = 0;
+}
+function scheduleRetryEvents() {
+  if (reconnRetryTimer || document.hidden || navigator.onLine === false) return;
+  const delay = Math.min(8000, 1500 * Math.pow(1.6, reconnBackoff++));
+  reconnRetryTimer = setTimeout(() => {
+    reconnRetryTimer = 0;
+    if (!esOk && !document.hidden && navigator.onLine !== false) connectEvents(true);
+  }, delay);
+}
+function connectEvents(force = false) {
   const n = sel || 0;
-  if (es && esNum === n && es.readyState !== 2) return;
+  if (!force && es && esNum === n && es.readyState !== 2) return;
+  if (reconnRetryTimer) { clearTimeout(reconnRetryTimer); reconnRetryTimer = 0; }
   if (es) es.close();
+  if (esNum !== n) activity = null;
+  heartbeatAt = 0;
   esNum = n; esOk = false;
+  scheduleReconnectUi(navigator.onLine === false);
   es = new EventSource('/_x/api/events?num=' + n);
   const stream = es;
+  stream.addEventListener('activity', e => {
+    if (es !== stream || sel !== n) return;
+    const data = JSON.parse(e.data);
+    heartbeatAt = Date.now();
+    activity = {num: n, at: data.idle == null ? null : heartbeatAt / 1000 - data.idle, confirm: data.confirm};
+    tickSilence();
+  });
   es.onopen = () => {
     if (es !== stream) return;
     esOk = true;
-    document.documentElement.classList.remove('stream-reconnecting');
+    reconnBackoff = 0;
+    if (reconnRetryTimer) { clearTimeout(reconnRetryTimer); reconnRetryTimer = 0; }
+    heartbeatAt = Date.now();
+    clearReconnectUi();
     setOffline(false);
-    // 服务端用建连时的状态作基线，首次连接和恢复后都需要读取一次当前快照。
-    loadSessions(); loadThread();
+    // 服务端用建连时的状态作基线，首次连接和恢复后都需要读取一次当前快照（刚主动拉过则短时去重）。
+    if (Date.now() - lastResumeFetch > 800) { loadSessions(); loadThread(); }
   };
   es.onerror = () => {
     if (es !== stream) return;
-    esOk = false; document.documentElement.classList.add('stream-reconnecting');
-    setConn('wait');
-  };          // 浏览器会自己重连；期间退回定时问
+    esOk = false;
+    if (document.hidden) return;
+    scheduleReconnectUi(navigator.onLine === false);
+    // Safari / WebKit 偶尔把失败流置为 CLOSED 或进入长退避，主动按轻退避重建避免干等。
+    if (stream.readyState === 2 || !reconnRetryTimer) scheduleRetryEvents();
+  };
   es.addEventListener('s', () => loadSessions());
   es.addEventListener('t', () => loadThread());
-  es.addEventListener('p', e => { partialText = JSON.parse(e.data).text || ''; showPartial(); });
+  es.addEventListener('p', e => { if (stream !== es || n !== sel) return; partialText = JSON.parse(e.data).text || ''; showPartial(); });
   es.addEventListener('th', e => { const d = JSON.parse(e.data); partialThought = d.text || ''; partialThoughtWait = !!d.wait; showThought(); });
 }
 function showThought() {
@@ -495,7 +638,8 @@ function showThought() {
     if (jb) jb.insertAdjacentElement('beforebegin', st);
     else plist.append(st);
   }
-  st.innerHTML = `${ICON.bulb}<div class="pt think-box"><div class="think-md md">${md(partialThought)}<i class="caret"></i></div></div>`;
+  st.innerHTML = `${ICON.bulb}<div class="pt think-box"><div class="think-md md">${md(partialThought, null, null, true)}<i class="caret"></i></div></div>`;
+  if (typeof renderMath === 'function') renderMath(st);
   if (atEnd) plist.scrollTop = plist.scrollHeight;
 }
 function showPartial() {
@@ -503,26 +647,84 @@ function showPartial() {
   if (!feed) return;
   feedScroll.sync();
   let el = document.querySelector('#col .live-draft');
-  if (!live || !partialText) { if (el) { el.remove(); feedScroll.restore(); } return; }
-  if (!el) { el = document.createElement('div'); el.className = 'cl live-draft';
-    live.insertAdjacentElement('beforebegin', el); }
-  // 流式正文也放聊天区，完整显示；写完后由归档正文接替。
-  el.innerHTML = `<div class="md">${md(partialText)}<i class="caret"></i></div>`;
+  // 空增量经常先于归档到达。保留正文，等快照在同一帧里接替，避免滚动高度骤降。
+  if (!live || !partialText) return;
+  if (!el) {
+    el = document.createElement('div');
+    el.className = 'cl live-draft';
+    el.dataset.message = 'draft';
+    live.insertAdjacentElement('beforebegin', el);
+  }
+  if (el.draftText === partialText) return;
+  if (el.draftText && !partialText.startsWith(el.draftText)) el.replaceChildren();
+  el.draftText = partialText;
+  const html = md(partialText, null, null, true) + '<i class="caret"></i>';
+  let body = el.firstElementChild;
+  if (!body) {
+    el.innerHTML = `<div class="md">${html}</div>`;
+    body = el.firstElementChild;
+    if (body?.children) for (const child of Array.from(body.children)) child._rawHtml = child.outerHTML;
+  } else {
+    // 已经读过的段落、公式块和折叠块保留原节点，避免流式输出时公式重排闪烁或折叠块被冲掉。
+    const next = document.createElement('template');
+    next.innerHTML = html;
+    let old = body.firstElementChild;
+    for (const node of Array.from(next.content.children)) {
+      const raw = node.outerHTML;
+      if (!old) { node._rawHtml = raw; body.append(node); continue; }
+      const after = old.nextElementSibling;
+      if (old._rawHtml && old._rawHtml === raw) {
+        old = after;
+        continue;
+      }
+      if (old.matches('details.code') && node.matches('details.code')) {
+        old.querySelector('small').textContent = node.querySelector('small').textContent;
+        const pre = old.querySelector('pre'), text = node.querySelector('pre').textContent;
+        if (pre.textContent !== text) pre.textContent = text;
+        old._rawHtml = raw;
+      } else if (!old.isEqualNode(node)) {
+        node._rawHtml = raw;
+        old.replaceWith(node);
+      } else {
+        old._rawHtml = raw;
+      }
+      old = after;
+    }
+    while (old) { const after = old.nextElementSibling; old.remove(); old = after; }
+  }
+  if (typeof renderMath === 'function') renderMath(body || el);
   feedScroll.restore();
 }
 
 // 点手机通知进来：打开通知说的那个对话。编号可能在地址里（?s=4），也可能在后台脚本记下的缓存里，或者直接发消息过来
-async function openFromNotice() {
+let lastNoticeOpen = {num: 0, at: 0};
+function openNoticeSession(num, instant = false) {
+  if (!num) return;
+  const now = Date.now();
+  const dup = lastNoticeOpen.num === num && now - lastNoticeOpen.at < 1500 && sel === num && $('#feed');
+  lastNoticeOpen = {num, at: now};
+  if (dup) {
+    if (isSinglePane() && !$('#app')?.classList.contains('in')) closeDrawer(instant);
+    return;
+  }
+  openSession(num, false, null, null, instant);
+}
+async function openFromNotice(instant = false) {
   let n = +new URLSearchParams(location.search).get('s') || 0;
   try {
     const c = await caches.open('anzhuo'), r = await c.match('/_x/__open');
     if (r) { n = n || +(await r.text()); await c.delete('/_x/__open'); }
   } catch (e) {}
   if (!n) return false;
-  history.replaceState(null, '', location.pathname); openSession(n); return true;
+  history.replaceState(null, '', location.pathname);
+  openNoticeSession(n, instant);
+  return true;
 }
 if ('serviceWorker' in navigator) navigator.serviceWorker.addEventListener('message', e => {
-  if (e.data && e.data.open) { caches.open('anzhuo').then(c => c.delete('/_x/__open')).catch(() => {}); openSession(+e.data.open); }
+  if (e.data && e.data.open) {
+    caches.open('anzhuo').then(c => c.delete('/_x/__open')).catch(() => {});
+    openNoticeSession(+e.data.open);
+  }
 });
 
 // 手机通知：只有加到主屏幕后打开（全屏模式）iPhone 才允许；第一次要点一下“开启通知”，之后每次打开悄悄续上订阅
@@ -547,3 +749,176 @@ async function setupPush() {
 }
 setupPush().catch(() => {});
 
+
+// 轮次只取实际显示的本人气泡，沿用正文的滚动锚点和跟随状态。
+function turnNavigator(feed, col, jump, setTop, snapshot) {
+  const bar = document.createElement('nav');
+  bar.className = 'turn-bar';
+  bar.hidden = true;
+  bar.setAttribute('aria-label', '按提问翻阅');
+  const angle = '<svg viewBox="0 0 24 24"><path d="m6 15 6-6 6 6"/></svg>';
+  bar.innerHTML = `<button hidden title="返回刚才的阅读位置">回原处</button><button aria-label="上一条我的消息">${angle}</button>
+    <button aria-label="打开对话目录" aria-haspopup="dialog"></button><button aria-label="下一条我的消息">${angle}</button>`;
+  jump.parentNode.append(bar);
+  const [back, prev, index, next] = bar.children;
+  let pinned, nodes = [], current = -1, origin, dialog, items = [], num, cached, signature;
+  const head = feed.parentNode.querySelector('.head');
+  const toggle = head.querySelector('#turnToggle');
+  bar.id = 'turnBar';
+  function expand(open) {
+    bar.hidden = !open;
+    toggle.setAttribute('aria-expanded', String(open));
+    if (open) update();
+  }
+  toggle.onclick = () => expand(bar.hidden);
+  feed.addEventListener('click', () => {
+    if (!bar.hidden && !String(getSelection() || '')) expand(false);
+  });
+  jump.parentNode.closest('.dock').querySelector('textarea')?.addEventListener('focus', () => expand(false));
+  for (const el of [bar, toggle]) el.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !bar.hidden) { expand(false); toggle.focus(); }
+  });
+  const offset = i => {
+    const line = Math.max(feed.getBoundingClientRect().top + 24, (head?.getBoundingClientRect().bottom || 0) + 12);
+    return nodes[i].getBoundingClientRect().top - line;
+  };
+  function update() {
+    if (bar.hidden || !nodes.length) return;
+    if (pinned && (stick || Math.abs(feed.scrollTop - pinned.top) > 2)) pinned = null;
+    let lo = 0, hi = nodes.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (offset(mid) <= 2) lo = mid + 1; else hi = mid;
+    }
+    current = pinned ? pinned.i : stick ? nodes.length - 1 : Math.max(0, lo - 1);
+    const label = (current + 1) + ' / ' + nodes.length;
+    if (index.textContent !== label) index.textContent = label;
+    prev.disabled = !current && offset(0) >= -2;
+    next.disabled = current === nodes.length - 1;
+  }
+  function reset() { pinned = null; origin = null; back.hidden = true; }
+  back.onclick = () => {
+    const {anchor, top, following} = origin;
+    reset();
+    if (following) return jump.click();
+    const row = anchor && col.querySelector(`[data-message="${CSS.escape(anchor.key)}"]`);
+    const el = anchor?.body ? row?.querySelector(':scope > .md') : row;
+    stick = false;
+    setTop(el ? feed.scrollTop + el.getBoundingClientRect().top - anchor.y : top);
+  };
+  function go(i) {
+    if (!nodes[i]) return;
+    if (!origin) origin = {top: feed.scrollTop, following: stick, anchor: snapshot()};
+    back.hidden = false;
+    stick = false;
+    setTop(feed.scrollTop + offset(i));
+    // 短回复不足一屏时仍可逐条选择。
+    pinned = {i, top: feed.scrollTop};
+    update();
+    nodes[i].querySelector('.you')?.animate?.([{backgroundColor:'var(--accsoft)'}, {}], {
+      duration: matchMedia('(prefers-reduced-motion:reduce)').matches ? 0 : 650
+    });
+  }
+  prev.onclick = () => go(offset(current) < -3 ? current : current - 1);
+  next.onclick = () => go(current + 1);
+  index.onclick = () => {
+    dialog = document.createElement('dialog');
+    dialog.className = 'turn-sheet';
+    dialog.setAttribute('aria-label', '对话目录');
+    dialog.innerHTML = `<header><strong>对话目录</strong><small></small><button aria-label="关闭目录">${ICON.close}</button></header>
+      <input type="search" placeholder="搜索我的提问" aria-label="搜索我的提问"><section></section>`;
+    feed.parentNode.append(dialog);
+    const panel = dialog, list = panel.querySelector('section'), search = panel.querySelector('input');
+    const status = panel.querySelector('small');
+    panel.querySelector('button').onclick = () => panel.close();
+    panel.onclose = () => panel.remove();
+    panel.onclick = e => {
+      if (e.target !== panel) return;
+      const r = panel.getBoundingClientRect();
+      if (e.clientX < r.left || e.clientY < r.top || e.clientX > r.right || e.clientY > r.bottom) panel.close();
+    };
+    const questions = nodes.map(n => items[+n.dataset.y]?.text?.trim() || '图片或附件');
+    const key = signature;
+    const smart = questions.length >= 8 && me.role === 'admin';
+    let groups = cached, loading = smart && !groups;
+    function draw(center) {
+      const q = search.value.trim().toLowerCase();
+      const rows = questions.map((t, i) => {
+        const start = t.toLowerCase().indexOf(q);
+        if (start < 0) return '';
+        const before = Math.max(0, start - 18);
+        const snippet = (before ? '…' : '') + esc(t.slice(before, start))
+          + (q ? '<mark>' + esc(t.slice(start, start + q.length)) + '</mark>' : '') + esc(t.slice(start + q.length, start + q.length + 140));
+        return `<button data-turn="${i}" aria-current="${current === i}"><small>${String(i+1).padStart(2,'0')}</small><span>${snippet}</span></button>`;
+      });
+      status.textContent = q ? rows.filter(Boolean).length + ' 条匹配' : loading ? '正在整理章节…' : questions.length + ' 轮';
+      list.innerHTML = !q && groups?.length ? groups.map(([first, title], k) => {
+        const end = (groups[k+1]?.[0] || rows.length + 1) - 1;
+        return `<details ${current+1 >= first && current < end ? 'open' : ''}><summary>${angle}<b>${esc(title)}</b><small>${first}–${end} 轮</small></summary>${rows.slice(first-1,end).join('')}</details>`;
+      }).join('') : rows.join('') || '<p>没有找到相关提问</p>';
+      const active = list.querySelector('[aria-current=true]');
+      if (center && active) active.scrollIntoView({block:'center'});
+      else list.scrollTop = 0;
+    }
+    list.onclick = e => {
+      const row = e.target.closest('[data-turn]');
+      if (!row) return;
+      panel.close();
+      go(+row.dataset.turn);
+    };
+    search.oninput = () => draw(!search.value);
+    search.onkeydown = e => { if (e.key === 'Enter' && !e.isComposing) list.querySelector('button')?.click(); };
+    if (!feed.dataset.full && (items.length >= 300 || searchHit)) {
+      const more = document.createElement('button');
+      more.className = 'turn-more';
+      more.textContent = '加载完整历史';
+      panel.insertBefore(more, list);
+      more.onclick = async () => {
+        more.disabled = true;
+        more.textContent = '正在读取…';
+        feed.dataset.full = '1';
+        searchHit = null;
+        lastKey = '';
+        await loadThread();
+        if (!feed.isConnected || !panel.isConnected) return;
+        if (!lastKey) {
+          delete feed.dataset.full;
+          more.disabled = false;
+          more.textContent = '重新加载完整历史';
+          return;
+        }
+        panel.close();
+        index.click();
+      };
+    }
+    panel.showModal();
+    draw(true);
+    if (loading) {
+      const initial = list.scrollTop;
+      api('chapters/' + num + (feed.dataset.full ? '?full=1' : searchHit ? '?' + new URLSearchParams({source: searchHit.source, target: searchHit.target}) : ''), {}).then(r => r.rows || []).catch(() => []).then(rows => {
+        if (signature !== key || !feed.isConnected) return;
+        if (rows.length && rows.at(-1)[0] <= questions.length) cached = groups = rows;
+        loading = false;
+        if (!panel.open || search.value) return;
+        if (list.scrollTop === initial && !list.contains(document.activeElement)) draw(true);
+        else status.textContent = groups ? '重新打开可查看章节' : questions.length + ' 轮';
+      });
+    }
+  };
+  function refresh(d) {
+    nodes = Array.from(col.querySelectorAll(':scope > .yw[data-y]'));
+    num = d.num;
+    items = d.items;
+    const key = JSON.stringify(nodes.map(n => items[+n.dataset.y]?.text));
+    if (signature !== key) {
+      pinned = null;
+      signature = key;
+      cached = null;
+      if (!dialog?.querySelector('.turn-more:disabled')) dialog?.close();
+    }
+    toggle.hidden = !nodes.length;
+    if (!nodes.length) expand(false);
+    update();
+  }
+  return {update, refresh, reset};
+}

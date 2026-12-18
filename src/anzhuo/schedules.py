@@ -32,7 +32,7 @@ def set_timezone(name: str) -> None:
 
 
 ACTIVE = {'dispatching', 'submitted', 'running'}
-MODELS = {'auto', 'opus', 'sonnet', 'haiku', 'fable', 'gpt', 'gemini'}
+MODELS = {'auto', 'gpt', 'gemini'}
 
 def next_slot(task: dict, now: float) -> float | None:
     if task['kind'] == 'once': return None
@@ -96,7 +96,7 @@ class Schedules:
         if model == 'deepseek': model = 'gpt'
         if model not in MODELS: raise ValueError('不支持这个模型')
         effort = data.get('effort') or 'medium'
-        if effort not in {'low','medium','high','xhigh','max'}: raise ValueError('不支持这个思考深度')
+        if effort not in {'low','medium','high','xhigh','max','ultra','persistent'}: raise ValueError('不支持这个思考深度')
         try:
             target = int(data['target']) if data.get('target') not in (None, '') else None
             if target is not None and target < 1: raise ValueError()

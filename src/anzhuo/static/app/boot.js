@@ -39,15 +39,38 @@ if (window.visualViewport) {
 }
 
 Object.assign(XE.lib, {$, esc, ICON, api, sheet, toast, openSession, openNew, ago, agoDays, WHERE_ICON, FOLDER_SAY});
-// 从快捷指令唤醒主屏幕 App 时，页面可能没有重载；新建指令也要在恢复前台时识别。
-let appReady = false;
+// 从快捷指令唤醒主屏幕 App 时，页面可能没有重载；新建与指定对话路由都要在恢复前台时识别。
+let appReady = false, shortcutNavSeq = 0;
 function openShortcutNew() {
-  if (!appReady || location.hash !== '#new' || document.querySelector('#main .newv')) return false;
-  openNew();
-  return true;
+  if (!appReady) return false;
+  if (location.hash === '#new') {
+    if (document.querySelector('#main .newv') && history.state?.n) return false;
+    history.replaceState(null, '', location.pathname);
+    if (!document.querySelector('#main .newv')) openNew();
+    return true;
+  }
+  const m = location.hash.match(/^#s(\d+)$/);
+  if (m) {
+    const num = +m[1];
+    if (num === sel && history.state?.s === num) return false;
+    const seq = ++shortcutNavSeq;
+    const noticeBefore = lastNoticeOpen.at;
+    history.replaceState(null, '', location.pathname);
+    loadSessions().then(() => {
+      if (seq !== shortcutNavSeq || lastNoticeOpen.at !== noticeBefore) return;
+      openSession(num);
+    });
+    return true;
+  }
+  return false;
 }
 addEventListener('hashchange', openShortcutNew);
-addEventListener('pageshow', openShortcutNew);
+addEventListener('pageshow', async e => {
+  if (!appReady) return;
+  const openedNotice = await openFromNotice();
+  const openedShortcut = openedNotice ? false : openShortcutNew();
+  if (e.persisted) resumeConnection(!(openedNotice || openedShortcut));
+});
 
 // 手机/窄屏首次进入的智能默认落地页：
 // 1. 等你确认 / 出错（最紧急）→ 2. 正在进行中 / 排队 → 3. 24 小时内刚做好（未读 / 有建议）→ 4. 否则直接进新对话
@@ -76,7 +99,7 @@ const boot = async () => {
   await loadSessions();
   appReady = true;
   const m = location.hash.match(/^#s(\d+)/);
-  if (await openFromNotice()) {} else if (m) { history.replaceState(null, '', location.pathname); openSession(+m[1], true, null, null, true); } else if (location.hash === '#new') { history.replaceState(null, '', location.pathname); openNew(true, '', true); }
+  if (await openFromNotice(true)) {} else if (m) { history.replaceState(null, '', location.pathname); openSession(+m[1], true, null, null, true); } else if (location.hash === '#new') { history.replaceState(null, '', location.pathname); openNew(true, '', true); }
   else if (location.hash === '#admin') { history.replaceState(null, '', location.pathname); openAdmin(); }
   else {
     const target = pickLandingSession();
@@ -88,7 +111,19 @@ const boot = async () => {
   setInterval(() => { if (!document.hidden && (!esOk || Date.now() - lastPoll > 20000)) { lastPoll = Date.now(); loadSessions(); } }, 4000);
   setInterval(() => { if (!document.hidden && !esOk) loadThread(); }, 3000);
   setInterval(() => { if (!document.hidden && $('#adm')) loadAdmin(); }, 30000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) lastAct = Date.now(); presence(!document.hidden); if (!document.hidden) { connectEvents(); loadSessions(); if (!openShortcutNew()) { loadThread(); openFromNotice(); } } });
+  document.addEventListener('visibilitychange', async () => {
+    if (document.hidden) {
+      presence(false);
+      // 手机和浏览器切到后台时主动温和关闭实时流，避免被系统强杀留下僵死连接与错误闪烁；macOS 桌面壳保留后台通知流。
+      if (!document.documentElement.classList.contains('macos-app')) pauseEvents();
+      return;
+    }
+    lastAct = Date.now();
+    presence(true);
+    const openedNotice = await openFromNotice();
+    const openedShortcut = openedNotice ? false : openShortcutNew();
+    resumeConnection(!(openedNotice || openedShortcut));
+  });
   // 键盘：⌘K 搜对话，⌘⇧O / ⌘N 新对话，⌘↑ ⌘↓ 上一个 / 下一个对话，Esc 回列表（手机上没键盘就用不到）
   addEventListener('keydown', e => {
     if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.isComposing && !e.defaultPrevented && e.key.length === 1 && !coarsePhone()) {   // 焦点不在输入框时直接打字：落进输入框
@@ -180,7 +215,7 @@ if (document.readyState === 'loading') document.addEventListener('DOMContentLoad
     if (feed) {
       feedScroll.sync();
       const dock = entries[0].target;
-      const topEl = dock.querySelector('.quick:not([hidden]), .composer') || dock;
+      const topEl = dock.querySelector('.jump-wrap') || dock.querySelector('.quick:not([hidden]), .composer') || dock;
       feed.style.paddingBottom = Math.ceil($('#main').getBoundingClientRect().bottom - topEl.getBoundingClientRect().top + 14) + 'px';
       feedScroll.restore();
     }
@@ -196,22 +231,24 @@ if (document.readyState === 'loading') document.addEventListener('DOMContentLoad
   window.visualViewport?.addEventListener('resize', refit);
 })();
 
-// 切换 WiFi / 蜂窝与从系统返回时，立即重建实时连接；不自动重发消息。
-function resumeConnection() {
+// 切换 WiFi / 蜂窝与从后台返回时，立即强行重建实时连接；不自动重发消息。
+function resumeConnection(withThread = true) {
   if (document.hidden) return;
-  if (es) es.close(); es = null; esOk = false;
-  connectEvents(); loadSessions(); loadThread();
+  reconnBackoff = 0;
+  lastResumeFetch = Date.now();
+  connectEvents(true);
+  loadSessions();
+  if (withThread) loadThread();
 }
-addEventListener('online', resumeConnection);
-addEventListener('offline', () => setOffline(true));
-addEventListener('pageshow', e => { if (e.persisted) resumeConnection(); });
+addEventListener('online', () => resumeConnection(true));
+addEventListener('offline', () => { setOffline(true); scheduleReconnectUi(true); });
 
 // 苹果 HIG 液态玻璃光学增强：
 // 1. 仅在 Chromium 浏览器注入分析型凸透镜边缘位移贴图（中心零畸变、边缘按斯涅尔定律弯折折射）；
 //    Safari / WebKit 暂不支持 backdrop-filter: url(#svg)，自动保持清透镜面玻璃不降级发灰。
 // 2. 所有悬浮液态玻璃控件支持触控/光标追光高光（--gx/--gy）与按压弹性反馈。
 (() => {
-  const LG_SEL = '.composer, .jump, .head .back, .head .pill, #usageBox .pill, #headActs .pill, .desktop-tools button, .fab, .wbar .pill, .quick button, .side .icon-btn';
+  const LG_SEL = '.jump, .head .back, .head .pill, #usageBox .pill, #headActs .pill, .desktop-tools button, .fab, .side .icon-btn';
 
   // 分析型凸透镜边缘位移贴图：R=dx, G=dy（128=0）；中心平坦无畸变，仅边缘弯折
   function makeLensMap(w, h, r, bezel) {

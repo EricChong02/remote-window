@@ -54,10 +54,14 @@ class AdminMixin:
                           getattr(b, "spend", None)) or self.store.get("rate2")
         from ..value_report import saved
         value = saved(self.usage_path.parent / "value_report.json")
+        claude_on = getattr(getattr(b, "cfg", None), "claude_enabled", True)
         return web.json_response({"value": {"md": value["md"], "at": value["at"]} if value else None, "accounts": accts, "usage": usage.summary(rows, names, days, now=now, rate=rate,
                                                                             since=(cycle_start if cycle_start is not None else now) if current_week else None,
                                                                             groups=usage.relay_groups(b.registry.sessions)),
-                                  "limits": [],
+                                  "claude_enabled": claude_on,
+                                  "limits": self._limits(engines.CLAUDE.limits(b.runner)) if claude_on else [],
+                                  "claude_checked_at": getattr(b.runner, "claude_checked_at", 0) if claude_on else 0,
+                                  "claude_check_failed": getattr(b.runner, "claude_check_failed", False) if claude_on else False,
                                   "limits_gpt": self._limits(getattr(b.runner, "limits_gpt", {})),
                                   "limits_gemini": self._limits(getattr(b.runner, "limits_gemini", {})),
                                   "gemini_available": engines.get("gemini").available(),

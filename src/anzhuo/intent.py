@@ -69,7 +69,7 @@ def limit_reset(text: str, now: float | None = None) -> float | None:
 def inline_overrides(text: str) -> tuple[str | None, str | None]:
     """话里明说了模型或深度（“用 opus”“深度调到高”），就以你说的为准。"""
     model = effort = None
-    if m := re.search(r"(?:用|换成|改用|切到|模型)\s*(opus|sonnet|haiku|fable)", text, re.I):
+    if m := re.search(r"(?:用|换成|改用|切到|模型)\s*(sonnet|opus|fable)", text, re.I):
         model = MODELS[m.group(1).lower()]
     elif re.search(r"(?:用|交给|让|切到|换成|模型)\s*(?:(?:gpt(?:-6)?|codex)[- ]*)?luna\b", text, re.I):
         model = "gpt"

@@ -267,29 +267,116 @@ const assert = require('node:assert/strict');
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 """ + md_block + """
 const html = md('> 谢谢纪老师理解！\\n> 后面重点做 AI 教学。');
-assert.match(html, /^<blockquote><button class="ib cpy"[^>]*>.*<\\/button><div class="bq-bd">谢谢纪老师理解！<br>后面重点做 AI 教学。<\\/div><\\/blockquote>$/);
+assert.match(html, /^<blockquote><div class="bq-acts">.*class="ib bq-reset".*class="ib bq-edit".*class="ib cpy".*<\\/div><div class="bq-bd">谢谢纪老师理解！<br>后面重点做 AI 教学。<\\/div><\\/blockquote>$/);
 const callout = md('> [!TIP] 小贴士\\n> 内容');
 assert.match(callout, /class="callout callout-tip"/);
 assert.equal(callout.includes('bq-bd'), false);
 
 let copied = [];
 let handler = null;
-const document = { addEventListener: (ev, fn) => { if (ev === 'click') handler = fn; } };
+const makeClassList = () => {
+  const set = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => set.add(x)),
+    remove: (...xs) => xs.forEach(x => set.delete(x)),
+    toggle: (x, force) => (force === undefined ? (set.has(x) ? (set.delete(x), false) : (set.add(x), true)) : (force ? set.add(x) : set.delete(x), !!force)),
+    contains: x => set.has(x),
+  };
+};
+const created = [];
+const document = {
+  addEventListener: (ev, fn) => { if (ev === 'click') handler = fn; },
+  createElement: tag => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      value: '',
+      style: {},
+      scrollHeight: 68,
+      attrs: {},
+      setAttribute(k, v) { this.attrs[k] = v; },
+      focus() { this.focused = true; },
+      remove() { this.removed = true; if (this.parent) this.parent._ta = null; },
+    };
+    created.push(el);
+    return el;
+  },
+};
 const copyBtn = (b, text) => copied.push(text);
 """ + click_block + """
-const bqBox = {
-  querySelector: sel => sel === '.bq-bd' ? { innerText: '谢谢纪老师理解！\\n后面重点做 AI 教学。\\n' } : null,
+// 1. 直接复制未修改引用卡片
+const bd = {
+  innerHTML: '谢谢纪老师理解！<br><b>后面</b>重点做 AI 教学。',
+  innerText: '谢谢纪老师理解！\\n后面重点做 AI 教学。\\n',
+  textContent: '谢谢纪老师理解！\\n后面重点做 AI 教学。',
+  hidden: false,
+  classList: makeClassList(),
 };
-const bqBtn = { closest: sel => sel === '.cpy' ? bqBtn : bqBox };
-handler({ target: bqBtn, preventDefault() {}, stopPropagation() {} });
+const editBtn = {
+  dataset: { tip: '编辑' },
+  attrs: {},
+  classList: makeClassList(),
+  setAttribute(k, v) { this.attrs[k] = v; },
+  closest: sel => sel === '.bq-edit' ? editBtn : sel === 'blockquote' ? bqBox : null,
+};
+const resetBtn = {
+  hidden: true,
+  classList: makeClassList(),
+  closest: sel => sel === '.bq-reset' ? resetBtn : sel === 'blockquote' ? bqBox : null,
+};
+const cpyBtn = {
+  closest: sel => sel === '.cpy' ? cpyBtn : sel === '.cw, details.code, blockquote' ? bqBox : null,
+};
+const bqBox = {
+  classList: makeClassList(),
+  _ta: null,
+  appendChild(el) { el.parent = this; this._ta = el; },
+  querySelector: sel => sel === '.bq-bd' ? bd : sel === '.bq-ta' ? bqBox._ta : sel === '.bq-edit' ? editBtn : sel === '.bq-reset' ? resetBtn : null,
+};
+handler({ target: cpyBtn, preventDefault() {}, stopPropagation() {} });
 assert.deepEqual(copied, ['谢谢纪老师理解！\\n后面重点做 AI 教学。']);
 
+// 2. 点击编辑 -> 原框修改 -> 编辑态直接点复制
+handler({ target: editBtn, preventDefault() {}, stopPropagation() {} });
+assert.equal(bqBox.classList.contains('bq-editing'), true);
+assert.equal(bd.hidden, true);
+assert.equal(editBtn.dataset.tip, '完成');
+assert.equal(resetBtn.hidden, true);
+const ta = bqBox._ta;
+assert.ok(ta && ta.focused);
+assert.equal(ta.value, '谢谢纪老师理解！\\n后面重点做 AI 教学。');
+
+ta.value = '谢谢陈老师理解！\\n下周重点打磨 AI 课程。\\n';
+ta.oninput();
+assert.equal(bqBox.classList.contains('bq-dirty'), true);
+assert.equal(resetBtn.hidden, false);
+handler({ target: cpyBtn, preventDefault() {}, stopPropagation() {} });
+assert.equal(copied.at(-1), '谢谢陈老师理解！\\n下周重点打磨 AI 课程。');
+
+// 3. 退出编辑后保留修改结果，再次复制仍为修改稿
+ta.onkeydown({ key: 'Escape', preventDefault() {} });
+assert.equal(bqBox.classList.contains('bq-editing'), false);
+assert.equal(bqBox._ta, null);
+assert.equal(bd.hidden, false);
+assert.equal(bd.classList.contains('bq-edited'), true);
+assert.equal(bd.textContent, '谢谢陈老师理解！\\n下周重点打磨 AI 课程。\\n');
+bd.innerText = bd.textContent;
+handler({ target: cpyBtn, preventDefault() {}, stopPropagation() {} });
+assert.equal(copied.at(-1), '谢谢陈老师理解！\\n下周重点打磨 AI 课程。');
+
+// 4. 点恢复原文 -> 恢复原始富文本与干净状态
+handler({ target: resetBtn, preventDefault() {}, stopPropagation() {} });
+assert.equal(bqBox.classList.contains('bq-dirty'), false);
+assert.equal(resetBtn.hidden, true);
+assert.equal(bd.classList.contains('bq-edited'), false);
+assert.equal(bd.innerHTML, '谢谢纪老师理解！<br><b>后面</b>重点做 AI 教学。');
+
+// 5. 代码块复制不受影响
 const codeBox = {
   querySelector: sel => sel === 'pre' ? { textContent: 'echo hi' } : null,
 };
-const codeBtn = { closest: sel => sel === '.cpy' ? codeBtn : codeBox };
+const codeBtn = { closest: sel => sel === '.cpy' ? codeBtn : sel === '.cw, details.code, blockquote' ? codeBox : null };
 handler({ target: codeBtn, preventDefault() {}, stopPropagation() {} });
-assert.deepEqual(copied, ['谢谢纪老师理解！\\n后面重点做 AI 教学。', 'echo hi']);
+assert.equal(copied.at(-1), 'echo hi');
 console.log('BQ_COPY_OK');
 """
     out = subprocess.check_output([shutil.which("node"), "-e", program], text=True)
@@ -297,6 +384,8 @@ console.log('BQ_COPY_OK');
     theme = (APP_DIR / "theme.css").read_text(encoding="utf-8")
     boot_js = (APP_DIR / "boot.js").read_text(encoding="utf-8")
     assert "border-left:0;background:var(--code-bg);box-shadow:inset 0 0 0 1px var(--card-border)" in theme
+    assert ".cl .md blockquote.bq-editing{" in theme
+    assert "#col blockquote.bq-editing" in load_js
     assert "dock.querySelector('.quick:not([hidden]), .composer') || dock" in boot_js
     assert "html:not(.ipad) #newBtn{display:none}" in theme
     assert "html:not(.ipad) .side .fab{" in theme
@@ -309,3 +398,356 @@ console.log('BQ_COPY_OK');
     assert ".head-right{display:inline-flex;align-items:center;gap:6px" in theme
     assert "height:44px!important;min-height:44px!important" in theme
     assert ".live .lh .spin{display:none}" in theme
+
+
+def test_delivery_tags_do_not_infer_start_from_age():
+    js = (APP_DIR / "thread.js").read_text()
+    assert "没开工" not in js
+    program = js[js.index("function deliveryTag("):js.index("function renderThread(")] + """
+const assert = require('node:assert/strict');
+const msg = {pending:true, age:600, text:'补充要求'};
+const live = {live:{request:'原始任务'}};
+assert.equal(deliveryTag({cached:true}, msg, true, false), '');
+assert.equal(deliveryTag({}, msg, false, true), '');
+assert.equal(deliveryTag({}, msg, false, false), '已送到');
+assert.equal(deliveryTag(live, msg, true, true), '排队中');
+assert.equal(deliveryTag(live, msg, false, false), '插话');
+assert.equal(deliveryTag(live, msg, false, true), '');
+"""
+    subprocess.run(["node", "-e", program], check=True)
+
+
+def test_seamless_reconnect_grace_and_no_activity_pill():
+    app_html = (APP_DIR.parent / "app.html").read_text(encoding="utf-8")
+    picker_js = (APP_DIR / "picker.js").read_text(encoding="utf-8")
+    theme_css = (APP_DIR / "theme.css").read_text(encoding="utf-8")
+    nav_js = (APP_DIR / "nav.js").read_text(encoding="utf-8")
+    boot_js = (APP_DIR / "boot.js").read_text(encoding="utf-8")
+    load_js = (APP_DIR / "thread-load.js").read_text(encoding="utf-8")
+
+    assert 'id="activity"' not in picker_js
+    assert "#activity:not([hidden])" not in theme_css
+    assert "最近活动" not in load_js
+    assert 'class="conn on" id="conn"' in app_html
+
+    events_block = nav_js[nav_js.index("// 实时推送："):nav_js.index("function showThought(")]
+    resume_block = boot_js[boot_js.index("function resumeConnection("):boot_js.index("addEventListener('online'")]
+    silence_block = load_js[load_js.index("function tickSilence("):load_js.index("// 看过的对话记在本机")]
+
+    program = """
+const assert = require('node:assert/strict');
+let now = 100000;
+Date.now = () => now;
+const timers = new Map();
+let nextTimerId = 1;
+global.setTimeout = (fn, ms) => { const id = nextTimerId++; timers.set(id, {fn, at: now + ms}); return id; };
+global.clearTimeout = id => { timers.delete(id); };
+const advance = ms => {
+  const target = now + ms;
+  while (true) {
+    let pick = null;
+    for (const [id, t] of timers.entries()) {
+      if (t.at <= target && (!pick || t.at < pick.at)) pick = {id, ...t};
+    }
+    if (!pick) break;
+    timers.delete(pick.id);
+    now = pick.at;
+    pick.fn();
+  }
+  now = target;
+};
+
+const classes = new Set();
+global.document = {
+  hidden: false,
+  documentElement: {
+    classList: {
+      add: c => classes.add(c),
+      remove: c => classes.delete(c),
+      contains: c => classes.has(c),
+    }
+  },
+  querySelector: () => null,
+};
+global.$ = () => null;
+Object.defineProperty(global, 'navigator', { value: { onLine: true }, configurable: true });
+let sel = 7, connState = 'on', offlineState = false, sessionsLoads = 0, threadLoads = 0;
+const setConn = st => { connState = st; };
+const setOffline = off => { offlineState = off; setConn(off ? 'off' : 'on'); };
+const loadSessions = () => { sessionsLoads++; };
+const loadThread = () => { threadLoads++; };
+
+const createdStreams = [];
+class FakeEventSource {
+  constructor(url) {
+    this.url = url;
+    this.readyState = 0;
+    this.closed = false;
+    this.listeners = {};
+    createdStreams.push(this);
+  }
+  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+  emit(type, data) { for (const fn of this.listeners[type] || []) fn({data: JSON.stringify(data)}); }
+  close() { this.closed = true; this.readyState = 2; }
+}
+global.EventSource = FakeEventSource;
+""" + events_block + "\n" + resume_block + "\n" + silence_block + """
+// 1. 首次建连在 3.5 秒宽限期内不显示重连提示，连上后保持干净
+connectEvents();
+assert.equal(createdStreams.length, 1);
+assert.equal(classes.has('stream-reconnecting'), false);
+assert.equal(connState, 'on');
+advance(200);
+createdStreams[0].readyState = 1;
+createdStreams[0].onopen();
+assert.equal(esOk, true);
+assert.equal(classes.has('stream-reconnecting'), false);
+assert.equal(sessionsLoads, 1);
+assert.equal(threadLoads, 1);
+
+// 2. 切后台主动温和关闭旧连接，不闪烁重连状态
+document.hidden = true;
+pauseEvents();
+assert.equal(createdStreams[0].closed, true);
+assert.equal(classes.has('stream-reconnecting'), false);
+assert.equal(es, null);
+
+// 3. 切回前台立刻强制新建连接，短时内连上全程无提示且不重复刷快照
+document.hidden = false;
+resumeConnection(true);
+assert.equal(createdStreams.length, 2);
+assert.equal(classes.has('stream-reconnecting'), false);
+assert.equal(sessionsLoads, 2);
+assert.equal(threadLoads, 2);
+advance(250);
+createdStreams[1].readyState = 1;
+createdStreams[1].onopen();
+assert.equal(esOk, true);
+assert.equal(sessionsLoads, 2);
+assert.equal(threadLoads, 2);
+
+// 4. 半开僵尸连接：表面 readyState=1 但超过 25 秒无心跳时自动强制重建
+advance(26000);
+tickSilence();
+assert.equal(createdStreams.length, 3);
+assert.equal(createdStreams[1].closed, true);
+
+// 5. 真正断线超过 3.5 秒才如实展示重连状态，并自动退避重试
+createdStreams[2].readyState = 2;
+createdStreams[2].onerror();
+assert.equal(classes.has('stream-reconnecting'), false);
+advance(1600);
+assert.equal(createdStreams.length, 4);
+assert.equal(classes.has('stream-reconnecting'), false);
+advance(2000);
+assert.equal(classes.has('stream-reconnecting'), true);
+assert.equal(connState, 'wait');
+createdStreams[3].readyState = 1;
+createdStreams[3].onopen();
+assert.equal(classes.has('stream-reconnecting'), false);
+assert.equal(connState, 'on');
+console.log('SEAMLESS_RECONNECT_OK');
+"""
+    out = subprocess.check_output([shutil.which("node"), "-e", program], text=True)
+    assert "SEAMLESS_RECONNECT_OK" in out
+
+
+def test_picker_exposes_ultra_and_astra_persistent_mode():
+    picker_js = (APP_DIR / "picker.js").read_text(encoding="utf-8")
+    theme_css = (APP_DIR / "theme.css").read_text(encoding="utf-8")
+    assert "repeat(var(--en,5),minmax(0,1fr))" in theme_css
+    assert ".mp-persist.on{" in theme_css
+    assert "['ultra', '极限']" in picker_js and "['persistent', '持续']" in picker_js
+    assert "持续工作" in picker_js
+
+    program = """
+const assert = require('node:assert/strict');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ICON = { chev: '<i></i>', plus: '', back: '', up: '' };
+const engKey = e => e === 'gpt' ? 'gpt' : e === 'gemini' ? 'gemini' : '';
+const modelLimits = () => [];
+const limits = [], limitsGpt = [], limitsGemini = [];
+const me = { role: 'admin' };
+const codexModels = [['gpt-6.2-sol', 'GPT-6.2 Sol'], ['gpt-6.3-astra', 'GPT-6.3 Astra']];
+const codexEfforts = {
+  'gpt-6.2-sol': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+  'gpt-6.3-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'],
+};
+const geminiModels = [['gemini-4-neon', 'Gemini 4 Neon']];
+const geminiDefault = 'gemini-4-neon';
+let lastHtml = '';
+const mpw = {
+  set innerHTML(v) { lastHtml = v; },
+  querySelector: () => null,
+};
+global.$ = sel => sel === '#mpw' ? mpw : sel === '#mp' ? { onclick: null } : null;
+global.window = { addEventListener() {}, visualViewport: null };
+global.document = { addEventListener() {} };
+global.requestAnimationFrame = fn => fn();
+global.getComputedStyle = () => ({ position: 'absolute' });
+global.innerWidth = 390; global.innerHeight = 844;
+""" + picker_js + """
+const initial = newChatModel(me);
+assert.deepEqual(initial, {model: 'gpt', engine_model: 'gpt-6.3-astra', effort: 'medium'});
+renderModel(initial, () => {}, true);
+assert.ok(lastHtml.includes('<span class="mp-main">Astra</span><span class="mp-sub">中</span>'));
+assert.deepEqual(newChatModel({role: 'user', default_model: 'opus', default_effort: 'high'}),
+                 {model: 'opus', effort: 'high'});
+const astra = codexModels.pop();
+assert.deepEqual(newChatModel(me), {model: 'auto', effort: ''});
+codexModels.push(astra);
+mpOpen = true;
+// 1. GPT-6.3 Astra: 6-stop rail (含极限) + 持续工作行
+renderModel({ model: 'gpt', engine_model: 'gpt-6.3-astra', effort: 'persistent' }, () => {}, false);
+assert.match(lastHtml, /style="--en:6"/);
+assert.match(lastHtml, /data-e="ultra">极限</);
+assert.match(lastHtml, /class="mp-persist on"/);
+assert.match(lastHtml, /<span class="mp-sub">持续<\\/span>/);
+
+// 2. GPT-6.2 Sol: 6-stop rail (含极限), 不显示持续工作行
+renderModel({ model: 'gpt', engine_model: 'gpt-6.2-sol', effort: 'ultra' }, () => {}, false);
+assert.match(lastHtml, /style="--en:6"/);
+assert.match(lastHtml, /data-e="ultra">极限</);
+assert.equal(lastHtml.includes('mp-persist'), false);
+
+// 3. Gemini: 5-stop rail (到最高), 不显示极限与持续工作
+renderModel({ model: 'gemini', engine_model: 'gemini-4-neon', effort: 'high' }, () => {}, false);
+assert.match(lastHtml, /style="--en:5"/);
+assert.equal(lastHtml.includes('data-e="ultra"'), false);
+assert.equal(lastHtml.includes('mp-persist'), false);
+modelOpts = [['opus','Claude Opus 5.5'], ['haiku','Claude Haiku 5.5'], ['sonnet','Claude Sonnet 5.5'], ['fable','Claude Fable 5.2'], ['gpt','GPT']];
+limits.push({name:'5 小时',pct:23}, {name:'本周',pct:45}, {name:'本周 Fable',pct:93});
+renderModel({model:'opus', effort:'medium'}, () => {}, false);
+assert.deepEqual(Array.from(lastHtml.matchAll(/data-m="([a-z]+)"/g), m => m[1]), ['sonnet','opus','fable']);
+assert.ok(lastHtml.includes('Fable 93%') && !lastHtml.includes('Haiku'));
+assert.ok(!lastHtml.includes('data-e="ultra"'));
+console.log('PICKER_PERSISTENT_OK');
+"""
+    out = subprocess.check_output([shutil.which("node"), "-e", program], text=True)
+    assert "PICKER_PERSISTENT_OK" in out
+
+
+def test_push_notification_click_not_hijacked_by_current_hash():
+    nav_src = (APP_DIR / "nav.js").read_text(encoding="utf-8")
+    boot_src = (APP_DIR / "boot.js").read_text(encoding="utf-8")
+    notice_src = nav_src[nav_src.index("// 点手机通知进来"):nav_src.index("// 手机通知：")]
+    shortcut_src = boot_src[boot_src.index("let appReady = false"):boot_src.index("// 手机/窄屏首次进入的智能默认落地页")]
+    vis_start = boot_src.rindex("document.addEventListener('visibilitychange'")
+    vis_end = boot_src.index("// 键盘：⌘K")
+    vis_src = boot_src[vis_start:vis_end]
+
+    program = """
+const assert = require('node:assert/strict');
+let sel = 990;
+let inNewView = false;
+let hasFeed = true;
+let drawerClosed = 0;
+let resumeCalls = [];
+let openedSessions = [];
+let openedNew = 0;
+let lastAct = 0;
+const listeners = { doc: {}, win: {}, sw: {} };
+const cacheMap = new Map();
+global.caches = {
+  async open() {
+    return {
+      async match(k) { return cacheMap.has(k) ? { async text() { return cacheMap.get(k); } } : undefined; },
+      async delete(k) { cacheMap.delete(k); },
+    };
+  },
+};
+global.location = { pathname: '/_x/', search: '', hash: '#s990' };
+global.history = {
+  state: { s: 990 },
+  replaceState(st, _, url) {
+    this.state = st;
+    if (typeof url === 'string') {
+      const idx = url.indexOf('#');
+      global.location.hash = idx >= 0 ? url.slice(idx) : '';
+      const q = url.indexOf('?');
+      global.location.search = q >= 0 ? url.slice(q, idx >= 0 ? idx : undefined) : '';
+    }
+  },
+};
+const navigator = {
+  serviceWorker: {
+    addEventListener(ev, fn) { listeners.sw[ev] = fn; },
+  },
+};
+global.document = {
+  hidden: false,
+  documentElement: { classList: { contains: () => false } },
+  querySelector(s) { return s === '#main .newv' ? (inNewView ? {} : null) : null; },
+  addEventListener(ev, fn) { listeners.doc[ev] = fn; },
+};
+global.addEventListener = (ev, fn) => { listeners.win[ev] = fn; };
+const $ = s => {
+  if (s === '#feed') return hasFeed ? {} : null;
+  if (s === '#app') return { classList: { contains: () => true } };
+  return null;
+};
+const isSinglePane = () => true;
+const closeDrawer = () => { drawerClosed++; };
+const presence = () => {};
+const pauseEvents = () => {};
+const resumeConnection = withThread => { resumeCalls.push(withThread); };
+const loadSessions = async () => {};
+const openNew = () => { inNewView = true; sel = null; history.replaceState({ n: 1 }, '', '#new'); openedNew++; };
+const openSession = num => {
+  inNewView = false;
+  sel = num;
+  history.replaceState({ s: num }, '', '#s' + num);
+  openedSessions.push(num);
+};
+""" + notice_src + "\n" + shortcut_src + "\n" + vis_src + """
+(async () => {
+  appReady = true;
+
+  // 场景 1a：当前停在 #s990，点击 #1015 通知回来（visibilitychange 先到，postMessage 后到）
+  cacheMap.set('/_x/__open', '1015');
+  await listeners.doc.visibilitychange();
+  assert.deepEqual(openedSessions, [1015]);
+  assert.equal(sel, 1015);
+  assert.equal(cacheMap.has('/_x/__open'), false);
+  assert.deepEqual(resumeCalls, [false]);
+  // 随后 SW postMessage 到达同一个 1015，不应重复重绘
+  listeners.sw.message({ data: { open: 1015 } });
+  assert.deepEqual(openedSessions, [1015]);
+
+  // 场景 1b：当前停在 #s1015，点击 #1020 通知回来（postMessage 先到，visibilitychange 后到）
+  openedSessions = []; resumeCalls = [];
+  cacheMap.set('/_x/__open', '1020');
+  listeners.sw.message({ data: { open: 1020 } });
+  await listeners.doc.visibilitychange();
+  assert.deepEqual(openedSessions, [1020]);
+  assert.equal(sel, 1020);
+  assert.equal(location.hash, '#s1020');
+
+  // 场景 2：当前停在新对话页 #new，点击 #1025 通知回来，不被 #new 拦截
+  openedSessions = []; resumeCalls = [];
+  openNew();
+  cacheMap.set('/_x/__open', '1025');
+  await listeners.doc.visibilitychange();
+  assert.deepEqual(openedSessions, [1025]);
+  assert.equal(sel, 1025);
+
+  // 场景 3：普通切回前台（无通知、无快捷指令），不误重开当前对话 #1025
+  openedSessions = []; resumeCalls = [];
+  await listeners.doc.visibilitychange();
+  assert.deepEqual(openedSessions, []);
+  assert.deepEqual(resumeCalls, [true]);
+
+  // 场景 4：快捷指令唤醒到新对话 #s1030（无通知）
+  openedSessions = []; resumeCalls = [];
+  location.hash = '#s1030';
+  await listeners.doc.visibilitychange();
+  await Promise.resolve();
+  assert.deepEqual(openedSessions, [1030]);
+  assert.equal(sel, 1030);
+  assert.deepEqual(resumeCalls, [false]);
+
+  console.log('NOTICE_OPEN_OK');
+})().catch(e => { console.error(e); process.exit(1); });
+"""
+    out = subprocess.check_output([shutil.which("node"), "-e", program], text=True)
+    assert "NOTICE_OPEN_OK" in out

@@ -177,3 +177,18 @@ def test_restricted_accounts_require_macos_and_root(monkeypatch):
     cfg.accounts = {"guest": {"role": "user", "root": "~/guest"}}
     with pytest.raises(ValueError, match="admin"):
         config.web_accounts(cfg)
+
+
+def test_claude_translation_requires_opt_in(tmp_path, monkeypatch):
+    from anzhuo import claude_translate
+    from anzhuo.sessions import Session
+
+    async def unexpected(*args, **kwargs):
+        pytest.fail("未授权的翻译调用")
+
+    monkeypatch.setattr(claude_translate, "korean", unexpected)
+    cfg = load_config(ROOT / "config.example.toml")
+    assert not cfg.claude_translate_ko and not cfg.claude_teacher_ko
+    bridge = Bridge(cfg, NoDingTalk(), data_dir=tmp_path)
+    session = Session(num=1, name="示例", cwd=str(tmp_path), engine="claude")
+    assert asyncio.run(bridge._claude_korean(session, "保留原文")) == "保留原文"

@@ -9,6 +9,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from anzhuo.app import Bridge
+from anzhuo.engines import MODELS
 from anzhuo.config import Config
 from anzhuo.extensions.course import course_previews, preview_allowed
 from anzhuo.report import Turn
@@ -69,7 +70,7 @@ def _bridge(tmp_path, upstream="http://127.0.0.1:9", **ext):
 
     async def new(tokens, text, inc, note="", kind=None, model=None, effort=None, **k):
         b.new.append((tokens, text, kind))
-        s = b.registry.add(Session(num=b.registry.reserve_num(), name="新", cwd=tokens[0] if tokens else "", model=model))
+        s = b.registry.add(Session(num=b.registry.reserve_num(), name="新", cwd=tokens[0] if tokens else "", engine="claude" if model in MODELS.values() else "codex", model=model))
         return s
 
     b.message, b.new_session = message, new
@@ -168,7 +169,7 @@ def test_proxy_links_and_pages(tmp_path):
         assert b.exts[0].course_session("l9", "示例课程") is s          # 发过这门课试课链接的对话
         c = await _login(b)
         try:
-            assert "试课：示例课程" in await (await c.get(f"/_x/t/{tid}")).text()
+            assert (await c.get(f"/_x/t/{tid}")).status == 404
             idx = await (await c.get("/_x/history")).text()
             assert "最近的课" in idx and "/workspace/_drafts/l9/course.json" in idx
             d = await (await c.get("/_x/api/sessions")).json()
@@ -316,11 +317,10 @@ def test_old_feedback_moves_into_ext(tmp_path):
 
 
 def test_feedback_reuses_separate_model_conversations(tmp_path):
-    from anzhuo.engines import MODELS
     async def go():
         b, root = _bridge(tmp_path)
         _course(root, "_drafts/c1", "示例课程")
-        opus = b.registry.add(Session(num=b.registry.reserve_num(), name="示例课程", cwd=str(root), model=MODELS['opus']))
+        opus = b.registry.add(Session(num=b.registry.reserve_num(), name="示例课程", cwd=str(root), engine="claude", model=MODELS['opus']))
         c = await _login(b)
         try:
             body = {"course": "/workspace/_drafts/c1/course.json", "text": "改标题", "model": "sonnet"}
@@ -352,14 +352,13 @@ def test_feedback_reuses_separate_model_conversations(tmp_path):
 
 def test_feedback_opens_new_when_reused_conversation_too_long(tmp_path):
     """复用的反馈对话太长（FEEDBACK_MAX_CONTEXT）：空闲时下一批反馈新开、型号照旧、告诉它旧对话编号；正在做时照旧排在它后面。"""
-    from anzhuo.engines import MODELS
     from anzhuo.extensions.course import FEEDBACK_MAX_CONTEXT
 
     async def go():
         b, root = _bridge(tmp_path)
         _course(root, "_drafts/c1", "示例课程")
         course = "/workspace/_drafts/c1/course.json"
-        old = b.registry.add(Session(num=b.registry.reserve_num(), name="示例课程", cwd=str(root), model=MODELS["opus"],
+        old = b.registry.add(Session(num=b.registry.reserve_num(), name="示例课程", cwd=str(root), engine="claude", model=MODELS["opus"],
                                      context_tokens=FEEDBACK_MAX_CONTEXT + 1, ext={"course": {"feedback": {"course": course}}}))
         c = await _login(b)
         try:

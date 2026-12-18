@@ -20,6 +20,9 @@ class Turn:
     schedule_run_id: str = ""
     codex_turn_id: str = ""
     request: str = ""  # 这一轮你说的话的开头，做标题
+    claude_choice: tuple[str, str] | None = field(default=None, kw_only=True)
+    claude_limits: dict = field(default_factory=dict, kw_only=True)
+    claude_originals: list = field(default_factory=list, kw_only=True)
     memory_referenced: bool = field(default=False, kw_only=True)
     memory_inputs: list[str] = field(default_factory=list, kw_only=True)
     said: str = ""  # 这一轮你说的完整的话（存进每轮记录；额度用完接力时远窗拼交接材料用）
@@ -55,7 +58,7 @@ class Turn:
     via: str = ""  # 这一轮是从哪说的：web / dingtalk / 扩展名（钉钉里说的，结果照旧全发回钉钉）
 
 
-EFFORT_CN = {"low": "低", "medium": "中", "high": "高", "xhigh": "很高", "max": "最高"}
+EFFORT_CN = {"low": "低", "medium": "中", "high": "高", "xhigh": "很高", "max": "最高", "ultra": "极限", "persistent": "持续"}
 LIMIT_CN = {"five_hour": "5 小时", "seven_day": "本周", "seven_day_fable": "本周 Fable", "seven_day_opus": "本周 Opus", "seven_day_sonnet": "本周 Sonnet"}
 
 
@@ -90,11 +93,11 @@ def _plain(line: str) -> str:
 
 
 def push_message(name: str, request: str, final: str, is_error: bool, awaiting: str, kind: str = "",
-                 limit_until: float = 0) -> tuple[str, str]:
+                 limit_until: float = 0, auto_resume: bool = True) -> tuple[str, str]:
     """手机通知：标题是哪个对话，正文一句短话说怎么样了（细节点进去看）。"""
     if limit_until:
         import time as _t
-        return name, f"额度用完了，{_t.strftime('%H:%M', _t.localtime(limit_until))} 恢复后自动接着做"
+        return name, f"额度用完了，{_t.strftime('%H:%M', _t.localtime(limit_until))} 恢复" + ("后自动接着做" if auto_resume else "，届时可手动继续")
     if is_error:
         return name, "出错了，点开看原因"
     if awaiting and kind != "suggest":
@@ -133,8 +136,9 @@ def status_line(turn: Turn, limits: dict[str, tuple[float, str | None]]) -> tupl
     if turn.compacted:
         warns.append("这一轮里对话自动压缩过一次，前面的细节它可能记得不准")
     keys = [("five_hour", "5 小时"), ("seven_day", "本周")]
-    if "fable" in turn.model.lower():
-        keys.append(("seven_day_fable", "本周 Fable"))
+    for model in ("sonnet", "opus", "fable"):
+        if model in turn.model.lower():
+            keys.append((f"seven_day_{model}", f"本周 {model.capitalize()}"))
     for key, short in keys:
         if key in limits:
             util, resets = limits[key]
@@ -224,7 +228,11 @@ def build(label: str, turn: Turn, cwd: str, limits: dict | None = None) -> tuple
             facts += f" · 文件 {len(turn.files)} 个见下"
     if turn.injected:
         facts += f" · 中途插话 {turn.injected} 次"
-    if turn.translated:
+    if turn.translated in ("failed", "partial"):
+        facts += " · 翻译未完成" if turn.translated == "failed" else " · 部分段落保留原文"
+    elif turn.translated == "远窗" or (turn.translated and turn.claude_choice):
+        facts += f" · 已由 {turn.translated} 译成中文"
+    elif turn.translated:
         facts += f" · 英文已由 {turn.translated} 译成中文"
     tail = ["---", facts]
     if turn.reviews:

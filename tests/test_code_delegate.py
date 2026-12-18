@@ -69,7 +69,7 @@ def test_handoff_runs_a_visible_codex_conversation_in_same_project(setup, monkey
         child, job = calls[0]
         assert row['state'] == 'completed' and row['child_num'] == child.num
         assert child.engine == 'codex' and child.owner == parent.owner
-        assert child.model == 'gpt-6.2-astra' and child.effort == 'medium'   # 后端：Astra、中等思考；其余 Sol、高思考
+        assert child.model == 'gpt-6.3-astra' and child.effort == 'medium'   # 后端：Astra、中等思考；其余 Sol、高思考
         assert d.PICK['*'] == {'model': 'gpt-6.2-sol', 'effort': 'high'}
         assert runner.registry.current == parent.num
         assert child in runner.registry.visible(parent.owner)

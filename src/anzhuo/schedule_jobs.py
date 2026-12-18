@@ -36,6 +36,7 @@ class ScheduleJobs:
         if data.get("target") and (not target or target.hidden):
             raise ValueError("目标对话不存在")
         model = data.get("model") or "auto"
+        self._manual_only(target, model)
         if target and model != "auto" and engines.switches(model, target.engine):
             raise ValueError("已有对话不能切换 Claude / Codex，请选择继承模型或新开专用对话")
         if data.get("folder") and data["folder"] not in b.cfg.folders:
@@ -44,6 +45,12 @@ class ScheduleJobs:
             from .task_groups import selected_project
             selected_project(b.cfg, data["project"])
         return b.schedules.upsert(data)
+
+    @staticmethod
+    def _manual_only(target, model):
+        if ((target and target.engine == "claude") or model == "claude"
+                or model in MODELS or model in MODELS.values()):
+            raise ValueError("Claude 仅支持手动发送，请为定时任务选择其他模型或对话")
 
     async def from_text(self, cmd: Cmd, inc: Incoming) -> bool:
         """话里说的是“每天 9 点帮我……”这类定时安排：建好任务并回一句，返回 True；不是就返回 False。"""
@@ -56,7 +63,7 @@ class ScheduleJobs:
             if inc.image_codes or inc.local_images or inc.files:
                 raise ValueError("定时任务请先用文字创建；需要的文件放在工作目录中")
             m, e = inline_overrides(cmd.text)
-            model = m if engines.engine_of(m) else "auto"
+            model = m if engines.engine_of(m) or m in MODELS.values() else "auto"
             plan.update(target=cmd.num or (b.registry.current if re.search("这个对话|接着|继续", cmd.text) else None),
                         model=model, effort=e or "medium")
             task = self.create(plan)
@@ -85,6 +92,7 @@ class ScheduleJobs:
         if s and self.busy(s.num):
             raise ValueError("目标对话正忙，请稍后重新安排")
         model = task["model"]
+        self._manual_only(s, model)
         if s and model != "auto" and engines.switches(model, s.engine):
             raise ValueError("目标对话的模型类型发生变化，请修改任务")
         if not s:
@@ -101,6 +109,7 @@ class ScheduleJobs:
                 pick, full = c.pick, c.full_model
             else:
                 pick, full = model, MODELS.get(model)
+            self._manual_only(None, pick)
             alt = engines.engine_of(pick)
             s = Session(num=num, name=task['title'], cwd=str(cwd), engine=alt or engines.CODEX.name,
                         model=full if alt else None, effort=task['effort'], renamed=True, titled=True)
