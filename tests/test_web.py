@@ -317,9 +317,11 @@ def test_files_delivered_and_uploaded(tmp_path):
         src = tmp_path / "tmpdir" / "研究生毕业证.pdf"
         src.parent.mkdir()
         src.write_bytes(b"%PDF-1.4 fake")
-        t = Turn(started=time.time() - 60, ended=time.time(), request="发毕业证", final_text="发了", files=[str(src)])
+        m4a = tmp_path / "tmpdir" / "双声部练习.m4a"
+        m4a.write_bytes(b"ftypM4A fake-audio")
+        t = Turn(started=time.time() - 60, ended=time.time(), request="发毕业证", final_text="发了", files=[str(src), str(m4a)])
         tid = w.save_turn("#7 毕业证", t, str(tmp_path), "做完了")
-        src.unlink()                                                      # 原处被清掉也不影响下载
+        src.unlink(); m4a.unlink()                                        # 原处被清掉也不影响下载
         rec = w._records(7)[0]
         assert rec["files"][0]["name"] == "研究生毕业证.pdf" and rec["files"][0]["size"] == 13
         sent = []
@@ -346,6 +348,15 @@ def test_files_delivered_and_uploaded(tmp_path):
             assert (await c.get(f"/_x/t/{tid}")).status == 404
             r = await c.get(f"/dl/{tid}/0")   # 网页里的下载地址在 /_x 外（主屏幕打开的案头能返回）
             assert r.status == 200 and await r.read() == b"%PDF-1.4 fake"
+            # 音视频预览必须返回标准 MIME 与 inline，iOS Safari 才能直接播；?download=1 仍强制下载
+            r = await c.get(f"/dl/{tid}/1")
+            assert r.status == 200 and await r.read() == b"ftypM4A fake-audio"
+            assert r.headers["Content-Type"] == "audio/mp4" and "inline" in r.headers["Content-Disposition"]
+            r = await c.get(f"/dl/{tid}/1", headers={"Range": "bytes=0-3"})
+            assert r.status == 206 and await r.read() == b"ftyp"
+            assert r.headers["Content-Type"] == "audio/mp4" and "inline" in r.headers["Content-Disposition"]
+            r = await c.get(f"/dl/{tid}/1?download=1")
+            assert r.status == 200 and "attachment" in r.headers["Content-Disposition"]
             data = "data:application/pdf;base64," + b64.b64encode(b"hello").decode()
             r = await (await c.post("/_x/api/send", json={"num": 7, "text": "看看这个", "files": [{"name": "../合同.pdf", "data": data}]})).json()
             assert r["ok"] and "附件已存到" in sent[0] and sent[0].endswith("合同.pdf）")
@@ -1254,10 +1265,13 @@ def test_search_index_incremental(tmp_path):
     ix.put(2, "x1", [{"who": "you", "text": "Hello World"}])
     assert ix.keys() == {1: "x1", 2: "x1"}
     assert list(ix.matches("海报", ix.keys())) == [(1, 1, "claude", "好的，海报做好了"), (1, 0, "you", "做一张海报")]
+    assert list(ix.matches("海报做好了", ix.keys())) == [(1, 1, "claude", "好的，海报做好了")]
     assert list(ix.matches("hello", {2: "x1"})) == [(2, 0, "you", "Hello World")]
     assert list(ix.matches("hello", {1: "x1", 2: "wrong-key"})) == []
     ix.put(1, "x2", [{"who": "you", "text": "换个话题"}])
     assert list(ix.matches("海报", ix.keys())) == []
+    assert list(ix.matches("海报做好了", ix.keys())) == []
+    assert list(ix.matches("换个话题", ix.keys())) == [(1, 0, "you", "换个话题")]
     ix.drop_except({2})
     assert ix.keys() == {2: "x1"}
     for p in tmp_path.glob("search.db-*"):
@@ -1282,21 +1296,38 @@ def test_search_jumps_to_old_relay_message(tmp_path, monkeypatch):
                                 busy=lambda n: False, queued=lambda n: []),
                       relays=NS(writing={}, targets=lambda s: []))
         for n in range(153):
+            extra_tag = "，蓝鲸起点" if n == 0 else ""
             w.save_turn("#1 蓝鲸记录", Turn(started=n + 1000, ended=n + 1001,
-                        request=f"第 {n} 条消息", final_text=f"第 {n} 条回复" + ("，蓝鲸" if n < 31 else "")),
+                        request=f"第 {n} 条消息", final_text=f"第 {n} 条回复" + ("，蓝鲸" if n < 31 else "") + extra_tag),
                         str(tmp_path), "完成")
         w.save_turn("#3 蓝鲸私有", Turn(started=1000, ended=1001, request="蓝鲸私有正文", final_text="蓝鲸私有回复"),
                     str(tmp_path), "完成")
+        # 额外造 31 个仅正文命中“珊瑚”的对话，验证按对话去重与跨页翻页
+        for idx in range(31):
+            snum = 10 + idx
+            reg.add(Session(num=snum, name=f"笔记 {idx}", cwd=str(tmp_path), engine="codex", updated=2000 + idx))
+            w.save_turn(f"#{snum} 笔记 {idx}", Turn(started=2000 + idx, ended=2001 + idx,
+                        request="看看珊瑚", final_text="珊瑚出现两次，再提一次珊瑚"), str(tmp_path), "完成")
         c = TestClient(TestServer(w.app()))
         await c.start_server()
         try:
             await c.post("/_x/login", data={"username": "u", "password": "p"})
             first = await (await c.get("/_x/api/search", params={"q": "蓝鲸"})).json()
+            # 同一对话既命中标题又命中 31 条正文：合并成 1 条归入标题组，并标注命中数，不再重复出现在正文组
             assert [r["num"] for r in first["title"]] == [1]
-            assert first["counts"]["said"] == 31 and len(first["said"]) == 30 and first["more"]
-            second = await (await c.get("/_x/api/search", params={"q": "蓝鲸", "page": 2})).json()
-            assert len(second["said"]) == 1 and not second["more"]
-            target = second["said"][0]["target"]
+            assert first["title"][0]["hit_count"] == 31 and len(first["title"][0]["hits"]) == 8
+            assert first["counts"]["said"] == 0 and not first["said"] and not first["more"]
+
+            # 跨多对话翻页，且每个对话命中多条正文也只占 1 行
+            coral1 = await (await c.get("/_x/api/search", params={"q": "珊瑚"})).json()
+            assert coral1["counts"]["said"] == 31 and len(coral1["said"]) == 30 and coral1["more"]
+            assert coral1["said"][0]["hit_count"] == 2 and len(coral1["said"][0]["hits"]) == 2
+            coral2 = await (await c.get("/_x/api/search", params={"q": "珊瑚", "page": 2})).json()
+            assert len(coral2["said"]) == 1 and not coral2["more"]
+
+            origin = await (await c.get("/_x/api/search", params={"q": "蓝鲸起点"})).json()
+            assert len(origin["said"]) == 1 and origin["said"][0]["num"] == 1
+            target = origin["said"][0]["target"]
             redirect = await (await c.get("/_x/api/thread/1")).json()
             assert redirect["redirect"] == 2
             data = await (await c.get("/_x/api/thread/2")).json()
@@ -1318,11 +1349,11 @@ def test_search_jumps_to_old_relay_message(tmp_path, monkeypatch):
 
             data = await (await c.get("/_x/api/thread/2", params={"source": 1, "target": target})).json()
             hits = [it for it in data["items"] if it.get("search_hit")]
-            assert len(hits) == 1 and hits[0]["text"] == "第 0 条回复，蓝鲸" and hits[0]["historical"]
-            # 回退隐藏归档后，不再返回已撤回的那一条。
+            assert len(hits) == 1 and hits[0]["text"] == "第 0 条回复，蓝鲸，蓝鲸起点" and hits[0]["historical"]
+            # 回退隐藏归档后，不再返回已撤回的那一条，命中总数同步扣减。
             root.codex_hidden.append("1-1000")
             changed = await (await c.get("/_x/api/search", params={"q": "蓝鲸"})).json()
-            assert changed["counts"]["said"] == 30
+            assert changed["title"][0]["hit_count"] == 30
         finally:
             await c.close()
 

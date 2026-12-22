@@ -17,7 +17,7 @@ from ..cards import step_label
 from ..checkpoints import Checkpoints
 from ..report import brief
 from . import policy
-from .base import COMPACT, Engine, check_folders, codex_instructions, handoff, role, sync_timeline_handoff
+from .base import typography_rules, COMPACT, Engine, check_folders, codex_instructions, handoff, role, sync_timeline_handoff
 
 if TYPE_CHECKING:
     from ..report import Turn
@@ -238,6 +238,8 @@ class CodexEngine(Engine):
         try:
             await conn.start()
             instructions = codex_instructions(getattr(runner, "language", "简体中文"), "" if delegated else getattr(runner, "extra_instructions", "")) + "\n" + rl.get("append", "")
+            if not delegated:
+                instructions += typography_rules(runner, s)
             if s.rewind_at == "__start__":
                 s.codex_id = None
                 s.codex_isolated = True

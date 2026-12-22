@@ -37,6 +37,7 @@ def busy(path: Path) -> bool:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rename", nargs=2, metavar=("NUM", "NAME"), help="重启时顺便给某个对话改名")
+    ap.add_argument("--rename-file", metavar="JSON", help="重启时批量改名：{编号: 新名字}（跳过已手动改名的对话）")
     ap.add_argument("--current", help="重启时顺便把某个对话设为当前对话")
     ap.add_argument("--add", nargs=3, metavar=("CLAUDE_ID", "CWD", "NAME"), help="重启时顺便把一个桌面端对话登记进来并设为当前对话")
     a = ap.parse_args()
@@ -62,6 +63,23 @@ def main() -> None:
         if a.rename[0] in d["sessions"]:
             d["sessions"][a.rename[0]]["name"] = a.rename[1]
             path.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+    if a.rename_file:
+        rf = Path(a.rename_file)
+        if rf.is_file():
+            mapping = json.loads(rf.read_text())
+            d = json.loads(path.read_text())
+            changed = False
+            for k, new_name in mapping.items():
+                row = d["sessions"].get(str(k))
+                if row and new_name and not row.get("renamed"):
+                    row["name"] = str(new_name)
+                    row["titled"] = True
+                    changed = True
+            if changed:
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(d, ensure_ascii=False, indent=1))
+                tmp.replace(path)
+            rf.unlink(missing_ok=True)
     if a.add:
         d = json.loads(path.read_text())
         if not any(s.get("claude_id") == a.add[0] for s in d["sessions"].values()):

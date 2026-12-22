@@ -18,6 +18,7 @@ _NAMES = re.compile(
     r'(?P<q>[`"\'])(?P<quoted>[^\n]{1,1024}?)(?P=q)|<(?P<angle>[^<>\n]+)>'
     r'|(?<![\w./:~-])(?P<plain>[~\w./+-]+?(?:' + "|".join(map(re.escape, _FORMATS)) +
     r'))(?![a-z0-9_/-]|\.[a-z0-9])', re.I)
+_OUTPUT_DIRS = ("成品", "导出", "output", "outputs", "dist")
 _IGNORE = {"node_modules", "__pycache__", "inbox", "outbox", "pdfpages", "tmp", "temp", "cache", "previews"}
 
 
@@ -28,8 +29,29 @@ def _names(text):
             yield name
 
 
+def _reply(turn):
+    return re.sub(r'(?ms)^\s*(?:```|~~~).*?(?:^\s*(?:```|~~~)|\Z)', '', turn.original_text or turn.final_text)
+
+
+def _command_texts(turn):
+    details = [e.get("detail") or "" for e in turn.timeline if e.get("kind") == "do"]
+    return [*turn.commands, *details]
+
+
+def _delivered_earlier(turn):
+    """回复点名成品目录里的完整路径、本轮又实际查看过它时，按交付处理，不看修改时间。
+    只给文件名、在原始材料等其他目录、或本轮没碰过的旧文件仍跳过。"""
+    commands = _command_texts(turn)
+    found = set()
+    for raw in _names(replace_attachment_links(_reply(turn), lambda *a: " ")):
+        parts = Path(raw).parts
+        if len(parts) > 1 and any(d in _OUTPUT_DIRS for d in parts[:-1]) and any(raw in c for c in commands):
+            found.add(raw)
+    return found
+
+
 def _candidates(turn, cwd, split_paths):
-    reply = re.sub(r'(?ms)^\s*(?:```|~~~).*?(?:^\s*(?:```|~~~)|\Z)', '', turn.original_text or turn.final_text)
+    reply = _reply(turn)
     links = []
 
     def link(image, label, path, markup):
@@ -181,8 +203,10 @@ def collect(s, turn, data_dir: Path):
         return
     seen, pending, renamed = set(), [], {}
 
+    earlier = _delivered_earlier(turn)
+
     def save(src, raw):
-        if saved := _snapshot(*src, out, turn):
+        if saved := _snapshot(*src, out, turn, archived=raw in earlier):
             target = Path(saved)
             (turn.images if target.suffix.lower() in IMG_EXT else turn.files).append(saved)
             if target.name != Path(raw).name:
@@ -212,7 +236,7 @@ def collect(s, turn, data_dir: Path):
         matches = {}
         # 构建脚本可能把路径拼出来，或命令在详细记录里也被截断。只按原名检查
         # 常见的成品目录，不遍历项目，不使用其他会话的发件箱。
-        paths.extend(f"{folder}/{name}" for folder in ("成品", "导出", "output", "outputs", "dist"))
+        paths.extend(f"{folder}/{name}" for folder in _OUTPUT_DIRS)
         for raw in dict.fromkeys(paths):
             try:
                 src = _source(raw, roots, data)

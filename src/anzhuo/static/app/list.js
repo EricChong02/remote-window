@@ -20,8 +20,7 @@ let listLimit = 60;
 function changeProject(name) {
   activeProject = name; listLimit = 60;
   try { sessionStorage.setItem('taskProject:' + me.name, name); } catch (_) {}
-  $('#q').value = ''; query = ''; searchPage = 1; searchSeq++;
-  $('#find').classList.remove('has');
+  if (typeof isSearchOpen === 'function' && isSearchOpen()) closeSearch(true);
   if (isSinglePane()) {
     renderSide();
     $('#list').closest('.scroll').scrollTop = 0;
@@ -115,9 +114,10 @@ function elapsedLabel(s) {
 const NOW = s => ['awaiting', 'error', 'running', 'queued', 'paused'].includes(s.status) || s.unread || s.suggest;
 const RANK = s => ['awaiting', 'error', 'running', 'queued', 'paused', 'idle'].indexOf(s.status);
 function sideRow(s) {
-  const state = rowState(s), ek = engKey(s.engine);
-  return `<button class="item ${s.status} ${s.suggest ? 'suggest' : ''} ${s.unread && s.num !== sel ? 'unread' : ''} ${s.num === sel ? 'sel' : ''} ${state ? '' : 'one'}" data-n="${s.num}"${ek ? ` data-engine="${ek}"` : ''}>
-      <span class="tx"><div class="nl"><span class="nm">${esc(s.name)}</span><span class="tm">${esc(ago(s.updated))}</span></div>${state ? `<div class="st"><span class="dot"></span><span class="sx" title="${esc(state)}">${esc(state)}</span>${elapsedLabel(s)}</div>` : ''}</span><span class="more" data-m="${s.num}">⋯</span></button>`;
+  const state = rowState(s), ek = engKey(s.engine), timeText = s.updated ? ago(s.updated) : '';
+  const tip = timeText ? `${s.name} · ${timeText}` : s.name;
+  return `<button class="item ${s.status} ${s.suggest ? 'suggest' : ''} ${s.unread && s.num !== sel ? 'unread' : ''} ${s.num === sel ? 'sel' : ''} ${state ? '' : 'one'}" data-n="${s.num}"${ek ? ` data-engine="${ek}"` : ''} title="${esc(tip)}">
+      <span class="tx"><div class="nl"><span class="nm">${esc(s.name)}</span><span class="tm">${esc(timeText)}</span></div>${state ? `<div class="st"><span class="dot"></span><span class="sx" title="${esc(state)}">${esc(state)}</span>${elapsedLabel(s)}</div>` : ''}</span><span class="more" data-m="${s.num}">⋯</span></button>`;
 }
 function renderSide() {
   if (typeof navAnimating !== 'undefined' && navAnimating) { sideDeferred = true; return; }
@@ -126,9 +126,7 @@ function renderSide() {
 function renderSideNow() {
   preserveSideScroll(() => {
     renderProjectBar();
-    XE.emit('side', {query, project: activeProject, folder: projects[activeProject] || ''});
-    $('#q').placeholder = activeProject ? '搜索' + activeProject + '的对话' : '搜对话：标题、说过的话';
-    if (query) return renderSearch();
+    XE.emit('side', {query: '', project: activeProject, folder: projects[activeProject] || ''});
     if (Object.keys(projects).length) return renderProjects();
     const prefs = groupPreferences(), buckets = new Map(), pinned = [], now = [];
     for (const s of sessions) {
@@ -176,6 +174,14 @@ async function delSession(num) {
     toast(`已删除“${s.name.slice(0, 10)}${s.name.length > 10 ? '…' : ''}”`, '撤销', () => restore(num));
   }
 }
+function openSessionInNewWindow(num) {
+  if (!num) return;
+  if (window.__rwMac && typeof window.__rwMac.openInNewWindow === 'function') {
+    window.__rwMac.openInNewWindow(num);
+  } else {
+    window.open(location.pathname + '#s' + num, '_blank');
+  }
+}
 function wireRows() {
   document.querySelectorAll('#list .item[data-n]').forEach(b => {
     let timer = 0, longed = false, x0 = 0, y0 = 0;
@@ -185,7 +191,13 @@ function wireRows() {
       const num = +b.dataset.n;
       const hit = b.dataset.target ? {source: num, target: b.dataset.target, q: b.dataset.query} : null;
       if (b.dataset.del) return restore(num, true, hit);
+      if (e.metaKey || e.ctrlKey) { e.preventDefault(); return openSessionInNewWindow(num); }
       openSession(num, false, null, hit);
+    };
+    b.onauxclick = e => {
+      if (e.button !== 1 || b.dataset.del || e.target.closest('.more')) return;
+      e.preventDefault();
+      openSessionInNewWindow(+b.dataset.n);
     };
     // 手机上长按 0.5 秒出菜单（删除 / 置顶 / 改名等）；手指移动（上下滚动或左滑收起抽屉）即取消长按
     b.addEventListener('touchstart', e => {
@@ -208,7 +220,7 @@ function wireRows() {
 async function manage(num, action, value) {
   const r = await api('manage/' + num, {action, value});
   if (!r.ok) { toast(r.error || '没改成，再试一次'); return false; }
-  await loadSessions(); if (query) renderSearch(); return true;
+  await loadSessions(); if (typeof isSearchOpen === 'function' && isSearchOpen()) { if (query) renderSearch(); else renderSearchEmpty(); } return true;
 }
 function sheet(html) {
   const el = document.createElement('div'); el.className = 'amenu'; el.innerHTML = `<div class="box">${html}</div>`;
@@ -291,7 +303,9 @@ async function scheduleForm(task = {}) {
 
 function rowMenu(num) {
   const s = sessions.find(x => x.num === num); if (!s) return;
+  const macApp = document.documentElement.classList.contains('macos-app');
   const el = sheet(`<div class="t">${esc(s.name)}</div>
+    ${macApp ? `<button data-a="newwin"><svg viewBox="0 0 24 24" style="width:18px;height:18px" aria-hidden="true"><rect x="3" y="5" width="14" height="12" rx="2"/><path d="M9 17v2a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V9a2 2 0 0 0-2-2h-2"/></svg>在新窗口打开</button>` : ''}
     <button data-a="pin"><svg viewBox="0 0 24 24" style="width:18px;height:18px" aria-hidden="true"><path d="m15 3 6 6-3 1-4 4v3l-7-7h3l4-4zM10 14l-6 6"/></svg>${s.pinned ? '取消置顶' : '置顶'}</button>
     <button data-a="share"><svg viewBox="0 0 24 24" style="width:18px;height:18px" aria-hidden="true"><path d="M12 3v12M8 7l4-4 4 4"/><path d="M4 13v5a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-5"/></svg>分享对话</button>
     <button data-a="rename"><svg viewBox="0 0 24 24" style="width:18px;height:18px"><path d="M4 20h4L19 9l-4-4L4 16z"/></svg>改名</button>
@@ -300,7 +314,10 @@ function rowMenu(num) {
     <div class="sep"></div><button class="del" data-a="del"><svg viewBox="0 0 24 24" style="width:18px;height:18px"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>删除</button>`);
   el.querySelectorAll('button').forEach(b => b.onclick = async () => {
     const a = b.dataset.a;
-    if (a === 'pin') {
+    if (a === 'newwin') {
+      el.remove();
+      openSessionInNewWindow(num);
+    } else if (a === 'pin') {
       el.remove();
       await manage(num, 'pin', !s.pinned);
     } else if (a === 'share') {
@@ -342,7 +359,7 @@ function rowMenu(num) {
   });
 }
 async function restore(num, open, hit) {
-  if (await manage(num, 'restore') && open) { $('#q').value = ''; setQuery(''); openSession(num, false, null, hit); }
+  if (await manage(num, 'restore') && open) { closeSearch(true); openSession(num, false, null, hit); }
 }
 let toastEl = null, toastTimer = 0;
 function toast(text, btn, fn, ms = 5000) {
@@ -353,42 +370,260 @@ function toast(text, btn, fn, ms = 5000) {
   document.body.appendChild(toastEl);
   toastTimer = setTimeout(() => { if (toastEl) { toastEl.remove(); toastEl = null; } }, ms);
 }
-// 搜索：标题、你说过的话、它的回复；删除 30 天内的也搜得到（点一下找回）
+// 独立搜索层：手机端全屏展开、电脑端居中浮层；点结果即关闭，侧栏始终保持对话列表
+let searchAbort = null, searchActiveIdx = -1;
+const RECENT_SEARCH_LIMIT = 6;
+function isSearchOpen() {
+  const ov = $('#searchOverlay');
+  return !!(ov && !ov.hidden);
+}
+function recentSearchKey() {
+  return 'recentSearch:' + (me?.name || '');
+}
+function loadRecentSearches() {
+  try {
+    const xs = JSON.parse(localStorage.getItem(recentSearchKey()) || '[]');
+    return Array.isArray(xs) ? xs.filter(x => typeof x === 'string' && x.trim()).slice(0, RECENT_SEARCH_LIMIT) : [];
+  } catch (_) { return []; }
+}
+function saveRecentSearch(term) {
+  const t = (term || '').trim();
+  if (!t) return;
+  const tl = t.toLowerCase();
+  const next = [t, ...loadRecentSearches().filter(x => x.toLowerCase() !== tl)].slice(0, RECENT_SEARCH_LIMIT);
+  try { localStorage.setItem(recentSearchKey(), JSON.stringify(next)); } catch (_) {}
+}
+function clearRecentSearches() {
+  try { localStorage.removeItem(recentSearchKey()); } catch (_) {}
+  renderRecentSearches();
+}
+function renderRecentSearches() {
+  const box = $('#searchRecent');
+  if (!box) return;
+  if (query) { box.hidden = true; box.innerHTML = ''; return; }
+  const xs = loadRecentSearches();
+  if (!xs.length) { box.hidden = true; box.innerHTML = ''; return; }
+  box.hidden = false;
+  box.innerHTML = `<span class="sr-title">最近搜索</span><div class="sr-chips">${xs.map(t => `<button type="button" class="sr-chip" data-term="${esc(t)}">${esc(t)}</button>`).join('')}</div><button type="button" class="sr-clear" id="srClear">清除</button>`;
+  box.querySelectorAll('.sr-chip').forEach(b => b.onclick = () => {
+    const term = b.dataset.term || '';
+    if ($('#q')) { $('#q').value = term; $('#q').focus(); }
+    setQuery(term);
+  });
+  const clr = box.querySelector('#srClear');
+  if (clr) clr.onclick = () => { clearRecentSearches(); $('#q')?.focus(); };
+}
 function setQuery(v) {
   if (query !== v.trim()) searchPage = 1;
-  query = v.trim(); $('#find').classList.toggle('has', !!v); renderSide();
+  query = v.trim();
+  searchActiveIdx = -1;
+  $('#find')?.classList.toggle('has', !!v);
+  if (!query && searchAbort) { searchAbort.abort(); searchAbort = null; }
+  if (!isSearchOpen()) return;
+  if (query) renderSearch();
+  else renderSearchEmpty();
 }
-const hl = (t, q) => { const i = t.toLowerCase().indexOf(q.toLowerCase()); return i < 0 ? esc(t) : esc(t.slice(0, i)) + '<mark>' + esc(t.slice(i, i + q.length)) + '</mark>' + esc(t.slice(i + q.length)); };
-async function renderSearch() {
-  const q = query, page = searchPage, seq = ++searchSeq;
-  if (!$('#list').querySelector('.sres')) $('#list').innerHTML = '<div class="note sres" style="padding:10px">搜索中…</div>';
-  let d; try { d = await api('search?' + new URLSearchParams({q, page, ...(activeProject ? {project: activeProject} : {})})); } catch (e) { return; }
-  if (seq !== searchSeq || q !== query) return;
-  const label = page > 1 ? `第 ${page} 页` : '';
-  const pager = page > 1 || d.more ? `<div class="search-pages">
-    ${page > 1 ? '<button class="pill" data-page="-1">上一页</button>' : ''}
-    ${label}${d.more ? '<button class="pill" data-page="1">下一页</button>' : ''}</div>` : '';
-  const row = (r, del) => { const ek = engKey(r.engine); return `<button class="item ${r.num === sel ? 'sel' : ''} ${del || r.snippet ? '' : 'one'}" data-n="${r.num}"${ek ? ` data-engine="${ek}"` : ''} ${r.target ? `data-target="${esc(r.target)}" data-query="${esc(q)}"` : ''} ${del ? 'data-del="1"' : ''}><span class="tx"><div class="nl"><span class="nm">${hl(r.name, q)}</span><span class="tm">${del ? '' : esc(ago(r.updated))}</span></div>
-    ${del ? `<div class="st">${r.hidden_at ? agoDays(r.hidden_at).replace('动过', '') + '删除 · 点一下找回' : '已删除 · 点一下找回'}</div>` : ''}
-    ${r.snippet ? `<div class="hit">${r.who === 'you' ? '你' : '回复'}：${hl(r.snippet, q)}</div>` : ''}</span></button>`; };
-  const parts = [['标题里有', d.title, false, d.counts?.title], ['说过的话里有', d.said, false, d.counts?.said], ['已删除里也有', d.deleted, true, d.counts?.deleted]].filter(([, xs]) => xs.length);
-  const extra = activeProject ? [] : XE.collect('search', q), lib = extra.map(x => x.html || '').join('');
-  preserveSideScroll(() => {
-    $('#list').innerHTML = `<div class="sres"></div>` + (lib + parts.map(([t, xs, del, count]) => `<div class="label">${t}（${count ?? xs.length}）</div>` + xs.map(r => row(r, del)).join('')).join('')
-      || (page === 1 ? `<div class="note" style="padding:10px">没找到“${esc(q)}”</div>` : ''));
-    $('#list').insertAdjacentHTML('beforeend', pager);
-    $('#list').querySelectorAll('[data-page]').forEach(b => b.onclick = () => {
-      searchPage += +b.dataset.page;
-      $('#list').closest('.scroll').scrollTop = 0;
-      renderSearch();
-    });
-    wireRows();
-    extra.forEach(x => x.wire && x.wire());
+const hl = (t, q) => {
+  if (!q) return esc(t);
+  const i = t.toLowerCase().indexOf(q.toLowerCase());
+  return i < 0 ? esc(t) : esc(t.slice(0, i)) + '<mark>' + esc(t.slice(i, i + q.length)) + '</mark>' + esc(t.slice(i + q.length));
+};
+function searchRowHTML(r, q, del) {
+  const ek = engKey(r.engine);
+  const moreHits = !del && Array.isArray(r.hits) && r.hits.length > 1 ? r.hits.slice(1) : [];
+  const badge = r.hit_count > 1
+    ? `<button type="button" class="shit-badge" data-expand="${r.num}" aria-expanded="false" title="查看这个对话里的其他命中">${r.hit_count} 处</button>`
+    : '';
+  const time = del ? '' : (r.updated ? `<span class="stm">${esc(ago(r.updated))}</span>` : '');
+  const subHits = moreHits.length
+    ? `<div class="shit-more" data-more-for="${r.num}" hidden>${moreHits.map(h => `<button type="button" class="shit-sub" data-n="${r.num}" data-target="${esc(h.target)}" data-query="${esc(q)}"><span class="shit">${h.who === 'you' ? '你' : '回复'}：${hl(h.snippet, q)}</span></button>`).join('')}${r.hit_count > r.hits.length ? `<div class="shit-cap">已显示最近 ${r.hits.length} 处，共 ${r.hit_count} 处</div>` : ''}</div>`
+    : '';
+  return `<div class="srow"><div class="sitem ${r.num === sel ? 'sel' : ''} ${del || r.snippet ? '' : 'one'}" role="option" tabindex="-1" data-n="${r.num}"${ek ? ` data-engine="${ek}"` : ''}${r.target ? ` data-target="${esc(r.target)}" data-query="${esc(q)}"` : ''}${del ? ' data-del="1"' : ''}><div class="snl"><span class="snm">${hl(r.name, q)}</span><span class="smeta">${badge}${time}</span></div>${del ? `<div class="sst">${r.hidden_at ? agoDays(r.hidden_at).replace('动过', '') + '删除 · 点一下找回' : '已删除 · 点一下找回'}</div>` : ''}${r.snippet ? `<div class="shit">${r.who === 'you' ? '你' : '回复'}：${hl(r.snippet, q)}</div>` : ''}</div>${subHits}</div>`;
+}
+function openSearchResult(el, e) {
+  const num = +el.dataset.n;
+  if (!num) return;
+  const q = el.dataset.query || query;
+  if (q) saveRecentSearch(q);
+  const hit = el.dataset.target ? {source: num, target: el.dataset.target, q} : null;
+  if (el.dataset.del) return restore(num, true, hit);
+  if (e && (e.metaKey || e.ctrlKey || e.button === 1)) {
+    e.preventDefault();
+    closeSearch(true);
+    return openSessionInNewWindow(num);
+  }
+  closeSearch(true);
+  openSession(num, false, null, hit);
+}
+function syncSearchActive(items) {
+  items.forEach((el, i) => el.classList.toggle('active', i === searchActiveIdx));
+  if (searchActiveIdx >= 0 && items[searchActiveIdx]) {
+    items[searchActiveIdx].scrollIntoView({block: 'nearest'});
+  }
+}
+function wireSearchList() {
+  const root = $('#searchList');
+  if (!root) return;
+  root.querySelectorAll('.sitem[data-n], .shit-sub[data-n]').forEach(el => {
+    el.onclick = e => {
+      if (e.target.closest('.shit-badge')) return;
+      openSearchResult(el, e);
+    };
+    el.onauxclick = e => {
+      if (e.button !== 1 || el.dataset.del || e.target.closest('.shit-badge')) return;
+      openSearchResult(el, e);
+    };
+  });
+  root.querySelectorAll('.shit-badge[data-expand]').forEach(btn => {
+    btn.onclick = e => {
+      e.stopPropagation();
+      const box = btn.closest('.srow')?.querySelector('.shit-more');
+      if (!box) return;
+      const opening = box.hidden;
+      box.hidden = !opening;
+      btn.setAttribute('aria-expanded', opening ? 'true' : 'false');
+      btn.classList.toggle('on', opening);
+    };
   });
 }
-{ let t = 0; $('#q').oninput = e => { clearTimeout(t); const v = e.target.value; $('#find').classList.toggle('has', !!v); t = setTimeout(() => setQuery(v), 300); }; }
-$('#q').onkeydown = e => { if (e.key === 'Escape') { e.target.value = ''; setQuery(''); } };
-$('#qclr').onclick = e => { e.preventDefault(); $('#q').value = ''; setQuery(''); $('#q').blur(); };
+function renderSearchEmpty() {
+  const root = $('#searchList');
+  if (!root) return;
+  renderRecentSearches();
+  const recent = (sessions || []).slice().sort((a, b) => b.updated - a.updated).slice(0, 10);
+  if (!recent.length) {
+    root.innerHTML = '<div class="search-empty">输入标题或说过的话来找对话</div>';
+    return;
+  }
+  root.innerHTML = `<div class="slabel">最近对话</div>` + recent.map(r => searchRowHTML(r, '', false)).join('');
+  wireSearchList();
+}
+async function renderSearch() {
+  const root = $('#searchList');
+  if (!root) return;
+  const q = query, page = searchPage, seq = ++searchSeq;
+  renderRecentSearches();
+  if (!q) return renderSearchEmpty();
+  if (searchAbort) searchAbort.abort();
+  searchAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  if (page === 1) {
+    const ql = q.toLowerCase();
+    const localTitles = (sessions || []).filter(s => (s.name || '').toLowerCase().includes(ql))
+      .sort((a, b) => b.updated - a.updated).slice(0, 30);
+    const localExtra = XE.collect('search', q), localLib = localExtra.map(x => x.html || '').join('');
+    if (localTitles.length || localLib) {
+      root.innerHTML = localLib
+        + (localTitles.length ? `<div class="slabel">标题里有（${localTitles.length}）</div>` + localTitles.map(r => searchRowHTML(r, q, false)).join('') : '')
+        + `<div class="search-hint">正在检索对话内容…</div>`;
+      wireSearchList();
+      localExtra.forEach(x => x.wire && x.wire(root));
+    } else {
+      root.innerHTML = '<div class="search-hint">搜索中…</div>';
+    }
+  }
+  let d;
+  try {
+    d = await api('search?' + new URLSearchParams({q, page}), null, searchAbort ? {signal: searchAbort.signal} : {});
+  } catch (e) { return; }
+  if (seq !== searchSeq || q !== query || !isSearchOpen()) return;
+  const label = page > 1 ? `第 ${page} 页` : '';
+  const pager = page > 1 || d.more ? `<div class="search-pages">
+    ${page > 1 ? '<button type="button" class="pill" data-page="-1">上一页</button>' : ''}
+    ${label}${d.more ? '<button type="button" class="pill" data-page="1">下一页</button>' : ''}</div>` : '';
+  const parts = [['标题里有', d.title, false, d.counts?.title], ['说过的话里有', d.said, false, d.counts?.said], ['已删除里也有', d.deleted, true, d.counts?.deleted]].filter(([, xs]) => xs.length);
+  const extra = XE.collect('search', q), lib = extra.map(x => x.html || '').join('');
+  root.innerHTML = (lib + parts.map(([t, xs, del, count]) => `<div class="slabel">${t}（${count ?? xs.length}）</div>` + xs.map(r => searchRowHTML(r, q, del)).join('')).join('')
+    || (page === 1 ? `<div class="search-empty">没找到“${esc(q)}”</div>` : '')) + pager;
+  root.scrollTop = 0;
+  searchActiveIdx = -1;
+  root.querySelectorAll('[data-page]').forEach(b => b.onclick = () => {
+    searchPage += +b.dataset.page;
+    renderSearch();
+  });
+  wireSearchList();
+  extra.forEach(x => x.wire && x.wire(root));
+}
+function openSearch(focus = true) {
+  const ov = $('#searchOverlay'), btn = $('#findBtn'), qEl = $('#q');
+  if (!ov) return;
+  if (searchAbort) { searchAbort.abort(); searchAbort = null; }
+  searchSeq++;
+  query = '';
+  searchPage = 1;
+  searchActiveIdx = -1;
+  if (qEl) qEl.value = '';
+  $('#find')?.classList.remove('has');
+  ov.hidden = false;
+  ov.classList.add('open');
+  if (btn) { btn.classList.add('on'); btn.setAttribute('aria-expanded', 'true'); }
+  renderSearchEmpty();
+  if ($('#searchList')) $('#searchList').scrollTop = 0;
+  if (focus && qEl) qEl.focus();
+}
+function closeSearch(clear = true) {
+  const ov = $('#searchOverlay'), btn = $('#findBtn'), qEl = $('#q');
+  if (searchAbort) { searchAbort.abort(); searchAbort = null; }
+  searchSeq++;
+  searchActiveIdx = -1;
+  if (clear) {
+    query = '';
+    searchPage = 1;
+    if (qEl) qEl.value = '';
+    $('#find')?.classList.remove('has');
+  }
+  if (ov) {
+    if (document.activeElement && ov.contains(document.activeElement)) document.activeElement.blur();
+    ov.classList.remove('open');
+    ov.hidden = true;
+  }
+  if (btn) { btn.classList.remove('on'); btn.setAttribute('aria-expanded', 'false'); }
+}
+if ($('#findBtn')) {
+  $('#findBtn').onmousedown = e => e.preventDefault();
+  $('#findBtn').onclick = () => {
+    if (isSearchOpen()) closeSearch(true);
+    else openSearch(true);
+  };
+}
+if ($('#searchClose')) $('#searchClose').onclick = () => closeSearch(true);
+if ($('#searchOverlay')) {
+  $('#searchOverlay').onclick = e => { if (e.target === $('#searchOverlay')) closeSearch(true); };
+  $('#searchOverlay').addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      closeSearch(true);
+      if (!isSinglePane()) $('#findBtn')?.focus();
+    }
+  });
+}
+if ($('#searchList')) {
+  $('#searchList').addEventListener('touchstart', () => {
+    if (document.activeElement === $('#q')) $('#q').blur();
+  }, {passive: true});
+}
+{ let t = 0; $('#q').oninput = e => { clearTimeout(t); const v = e.target.value; $('#find')?.classList.toggle('has', !!v); t = setTimeout(() => setQuery(v), 120); }; }
+$('#q').onkeydown = e => {
+  if (e.key === 'Escape') { e.preventDefault(); closeSearch(true); if (!isSinglePane()) $('#findBtn')?.focus(); return; }
+  if (e.isComposing) return;
+  const items = [...document.querySelectorAll('#searchList .sitem[data-n], #searchList .cgo.lib')];
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    if (!items.length) return;
+    e.preventDefault();
+    searchActiveIdx = e.key === 'ArrowDown'
+      ? (searchActiveIdx + 1) % items.length
+      : (searchActiveIdx <= 0 ? items.length - 1 : searchActiveIdx - 1);
+    syncSearchActive(items);
+  } else if (e.key === 'Enter') {
+    const target = items[searchActiveIdx] || items[0];
+    if (target) {
+      e.preventDefault();
+      target.click();
+    }
+  }
+};
+$('#qclr').onmousedown = e => e.preventDefault();
+$('#qclr').onclick = e => { e.preventDefault(); $('#q').value = ''; setQuery(''); $('#q').focus(); };
 
 // 标题下一行：问候 + 几件在做、几件等你，一眼看清现在的情况
 const OWNER = '';   // 想在问候里带称呼就填上，比如 '张老师'

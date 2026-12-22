@@ -3,8 +3,20 @@ import WebKit
 import UniformTypeIdentifiers
 
 protocol MainWindowControllerDelegate: AnyObject {
-    func mainWindowDidUpdateSnapshot(_ snapshot: WorkspaceSnapshot)
-    func mainWindowDidChangeVisibility(_ visible: Bool)
+    func mainWindowDidUpdateSnapshot(_ controller: MainWindowController, snapshot: WorkspaceSnapshot)
+    func mainWindowDidUpdateActiveSession(_ controller: MainWindowController)
+    func mainWindowDidChangeVisibility(_ controller: MainWindowController)
+    func mainWindowShouldDestroyOnClose(_ controller: MainWindowController) -> Bool
+    func mainWindowDidClose(_ controller: MainWindowController)
+    func mainWindow(_ controller: MainWindowController, didRequestNewWindowForSession num: Int?)
+    func mainWindow(
+        _ controller: MainWindowController,
+        didTriggerNotification num: Int,
+        name: String,
+        status: String,
+        word: String,
+        detail: String
+    )
 }
 
 final class MainWindowController: NSWindowController,
@@ -13,6 +25,8 @@ final class MainWindowController: NSWindowController,
                                   WKUIDelegate,
                                   WKDownloadDelegate,
                                   WebBridgeDelegate {
+    static let frameAutosaveName = "RemoteWindowMainFrame"
+
     weak var delegate: MainWindowControllerDelegate?
 
     let webView: WKWebView
@@ -21,9 +35,22 @@ final class MainWindowController: NSWindowController,
     private var downloadDestinations: [ObjectIdentifier: URL] = [:]
     private var lastSnapshotAt = Date.distantPast
     private var keepAliveTimer: Timer?
-    private var currentSnapshot: WorkspaceSnapshot = .empty
+    private var isCleanedUp = false
 
-    init() {
+    private(set) var currentSnapshot: WorkspaceSnapshot = .empty
+    private(set) var activeSessionNum: Int?
+    private(set) var activeSessionTitle: String = ""
+    private(set) var lastFocusedAt = Date()
+
+    var isWindowVisible: Bool {
+        (window?.isVisible ?? false) && !(window?.isMiniaturized ?? true)
+    }
+
+    init(
+        initialSessionNum: Int? = nil,
+        referenceFrame: NSRect? = nil,
+        autosaveName: String? = nil
+    ) {
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .default()
         config.defaultWebpagePreferences.allowsContentJavaScript = true
@@ -53,11 +80,19 @@ final class MainWindowController: NSWindowController,
         win.isMovableByWindowBackground = false
         win.minSize = NSSize(width: 860, height: 560)
         win.collectionBehavior = [.fullScreenPrimary, .managed]
+        win.tabbingMode = .disallowed
         win.isReleasedWhenClosed = false
         win.backgroundColor = Self.adaptiveWindowBackground()
-        win.center()
-        win.setFrameAutosaveName("RemoteWindowMainFrame")
         win.contentView = wv
+
+        if let ref = referenceFrame {
+            win.setFrame(Self.cascadedFrame(from: ref), display: false)
+        } else {
+            win.center()
+            if let autosaveName {
+                win.setFrameAutosaveName(autosaveName)
+            }
+        }
 
         super.init(window: win)
 
@@ -68,13 +103,57 @@ final class MainWindowController: NSWindowController,
         wv.uiDelegate = self
         wv.pageZoom = AppConfig.shared.pageZoom
 
+        if let num = initialSessionNum, num > 0 {
+            self.activeSessionNum = num
+        }
+
         startKeepAliveTimer()
-        loadTargetURL()
+        loadTargetURL(sessionNum: initialSessionNum)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        cleanup()
+    }
+
+    private static func cascadedFrame(from ref: NSRect) -> NSRect {
+        let stepX: CGFloat = 28
+        let stepY: CGFloat = 28
+        let screen = NSScreen.screens.first { $0.visibleFrame.intersects(ref) } ?? NSScreen.main
+        var target = NSRect(
+            x: ref.origin.x + stepX,
+            y: ref.origin.y - stepY,
+            width: ref.width,
+            height: ref.height
+        )
+        guard let visible = screen?.visibleFrame else { return target }
+
+        let nearlyFullWidth = ref.width > visible.width - 56
+        let nearlyFullHeight = ref.height > visible.height - 56
+        if nearlyFullWidth || nearlyFullHeight {
+            let width = min(ref.width, max(980, visible.width - 80))
+            let height = min(ref.height, max(640, visible.height - 64))
+            target.size = NSSize(width: width, height: height)
+            target.origin.x = visible.minX + 40
+            target.origin.y = visible.maxY - height - 32
+        } else {
+            let width = min(target.width, visible.width)
+            let height = min(target.height, visible.height)
+            target.size = NSSize(width: width, height: height)
+            let overflowRight = target.maxX > visible.maxX - 8
+            let overflowBottom = target.minY < visible.minY + 8
+            if overflowRight || overflowBottom {
+                target.origin.x = visible.minX + 36
+                target.origin.y = visible.maxY - height - 36
+            }
+        }
+        target.origin.x = min(max(target.origin.x, visible.minX), visible.maxX - target.width)
+        target.origin.y = min(max(target.origin.y, visible.minY), visible.maxY - target.height)
+        return target
     }
 
     private static func adaptiveWindowBackground() -> NSColor {
@@ -90,8 +169,14 @@ final class MainWindowController: NSWindowController,
 
     // MARK: - 导航与窗口控制
 
-    func loadTargetURL() {
-        let url = AppConfig.shared.targetURL
+    func loadTargetURL(sessionNum: Int? = nil) {
+        var url = AppConfig.shared.targetURL
+        if let num = sessionNum, num > 0, var comp = URLComponents(url: url, resolvingAgainstBaseURL: false) {
+            comp.fragment = "s\(num)"
+            if let withHash = comp.url {
+                url = withHash
+            }
+        }
         var req = URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 30)
         req.setValue("zh-CN,zh;q=0.9", forHTTPHeaderField: "Accept-Language")
         webView.load(req)
@@ -101,7 +186,7 @@ final class MainWindowController: NSWindowController,
         if webView.url != nil {
             webView.reload()
         } else {
-            loadTargetURL()
+            loadTargetURL(sessionNum: activeSessionNum)
         }
     }
 
@@ -111,23 +196,9 @@ final class MainWindowController: NSWindowController,
             window.deminiaturize(nil)
         }
         window.makeKeyAndOrderFront(nil)
+        lastFocusedAt = Date()
         NSApp.activate(ignoringOtherApps: true)
-        delegate?.mainWindowDidChangeVisibility(true)
-    }
-
-    func toggleVisibility() {
-        guard let window else { return }
-        if window.isVisible && !window.isMiniaturized && NSApp.isActive {
-            hideToBackground()
-        } else {
-            showAndFocus()
-        }
-    }
-
-    func hideToBackground() {
-        window?.orderOut(nil)
-        NSApp.hide(nil)
-        delegate?.mainWindowDidChangeVisibility(false)
+        delegate?.mainWindowDidChangeVisibility(self)
     }
 
     func openSession(_ num: Int) {
@@ -146,21 +217,8 @@ final class MainWindowController: NSWindowController,
         webView.evaluateJavaScript("window.__rwMac && window.__rwMac.focusSearch()") { _, _ in }
     }
 
-    func zoomIn() {
-        let next = min(webView.pageZoom + 0.1, 1.8)
-        webView.pageZoom = next
-        AppConfig.shared.pageZoom = next
-    }
-
-    func zoomOut() {
-        let next = max(webView.pageZoom - 0.1, 0.7)
-        webView.pageZoom = next
-        AppConfig.shared.pageZoom = next
-    }
-
-    func resetZoom() {
-        webView.pageZoom = 1.0
-        AppConfig.shared.pageZoom = 1.0
+    func applyPageZoom(_ zoom: CGFloat) {
+        webView.pageZoom = zoom
     }
 
     func goBack() {
@@ -171,12 +229,34 @@ final class MainWindowController: NSWindowController,
         if webView.canGoForward { webView.goForward() }
     }
 
+    func cleanup() {
+        guard !isCleanedUp else { return }
+        isCleanedUp = true
+        keepAliveTimer?.invalidate()
+        keepAliveTimer = nil
+        webView.evaluateJavaScript("window.pauseEvents && window.pauseEvents()") { _, _ in }
+        webView.stopLoading()
+        webView.navigationDelegate = nil
+        webView.uiDelegate = nil
+        bridge.delegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: WebBridge.handlerName)
+        window?.delegate = nil
+    }
+
+    private func updateWindowTitle(from title: String) {
+        let clean = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let target = clean.isEmpty ? "远窗" : "\(clean) — 远窗"
+        if window?.title != target {
+            window?.title = target
+        }
+    }
+
     private func startKeepAliveTimer() {
         keepAliveTimer?.invalidate()
         keepAliveTimer = Timer.scheduledTimer(withTimeInterval: 20, repeats: true) { [weak self] _ in
             guard let self else { return }
             let stale = Date().timeIntervalSince(self.lastSnapshotAt) > 25
-            let hidden = !(self.window?.isVisible ?? false) || !NSApp.isActive
+            let hidden = !self.isWindowVisible || !NSApp.isActive
             if stale && hidden && self.webView.url != nil {
                 self.webView.evaluateJavaScript("window.__rwMac && window.__rwMac.keepAliveTick()") { _, _ in }
             }
@@ -185,11 +265,38 @@ final class MainWindowController: NSWindowController,
 
     // MARK: - NSWindowDelegate
 
+    func windowDidBecomeKey(_ notification: Notification) {
+        lastFocusedAt = Date()
+        delegate?.mainWindowDidChangeVisibility(self)
+    }
+
+    func windowDidBecomeMain(_ notification: Notification) {
+        lastFocusedAt = Date()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        delegate?.mainWindowDidChangeVisibility(self)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        lastFocusedAt = Date()
+        delegate?.mainWindowDidChangeVisibility(self)
+    }
+
     func windowShouldClose(_ sender: NSWindow) -> Bool {
-        // ⌘W 或点红灯时藏入后台菜单栏，保持 SSE 与原生通知在线
+        if delegate?.mainWindowShouldDestroyOnClose(self) == true {
+            return true
+        }
+        // 最后一个窗口按 ⌘W 或点红灯时藏入后台菜单栏，保持 SSE 与原生通知在线
+        sender.saveFrame(usingName: Self.frameAutosaveName)
         sender.orderOut(nil)
-        delegate?.mainWindowDidChangeVisibility(false)
+        delegate?.mainWindowDidChangeVisibility(self)
         return false
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        cleanup()
+        delegate?.mainWindowDidClose(self)
     }
 
     func windowDidEnterFullScreen(_ notification: Notification) {
@@ -211,19 +318,30 @@ final class MainWindowController: NSWindowController,
         window?.performZoom(nil)
     }
 
+    func webBridgeDidRequestNewWindow(sessionNum: Int?) {
+        delegate?.mainWindow(self, didRequestNewWindowForSession: sessionNum)
+    }
+
+    func webBridgeDidUpdateActiveSession(num: Int?, title: String) {
+        activeSessionNum = num
+        activeSessionTitle = title
+        updateWindowTitle(from: title)
+        delegate?.mainWindowDidUpdateActiveSession(self)
+    }
+
     func webBridgeDidUpdateSnapshot(_ snapshot: WorkspaceSnapshot) {
         lastSnapshotAt = Date()
         currentSnapshot = snapshot
-        NotificationManager.shared.updateDockBadge(count: snapshot.badgeCount)
-        delegate?.mainWindowDidUpdateSnapshot(snapshot)
+        activeSessionNum = snapshot.activeSessionNum
+        activeSessionTitle = snapshot.activeSessionTitle
+        updateWindowTitle(from: snapshot.activeSessionTitle)
+        delegate?.mainWindowDidUpdateSnapshot(self, snapshot: snapshot)
     }
 
     func webBridgeDidTriggerNotification(num: Int, name: String, status: String, word: String, detail: String) {
-        let winVisible = (window?.isVisible ?? false) && !(window?.isMiniaturized ?? true)
-        let watchingSameSession = NSApp.isActive && winVisible && (currentSnapshot.activeSessionNum == num)
-        guard !watchingSameSession else { return }
-        NotificationManager.shared.postSessionNotification(
-            num: num,
+        delegate?.mainWindow(
+            self,
+            didTriggerNotification: num,
             name: name,
             status: status,
             word: word,
@@ -343,7 +461,18 @@ final class MainWindowController: NSWindowController,
             NSWorkspace.shared.open(url)
             return nil
         }
-        // 同域新开页（如“完整过程”或“试课预览”）用独立子窗口承载，保留登录态与视觉一致性
+        // 同域指向远窗主页面或特定对话（如 /_x/#s123）时，直接以完整远窗窗口打开
+        let targetPath = AppConfig.shared.targetURL.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let urlPath = url.path.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        if urlPath == targetPath {
+            var sessionNum: Int? = nil
+            if let frag = url.fragment, frag.hasPrefix("s"), let num = Int(frag.dropFirst()), num > 0 {
+                sessionNum = num
+            }
+            delegate?.mainWindow(self, didRequestNewWindowForSession: sessionNum)
+            return nil
+        }
+        // 其他同域新开页（如“完整过程”或“试课预览”）用独立子窗口承载，保留登录态与视觉一致性
         let childWV = WKWebView(frame: .zero, configuration: configuration)
         childWV.navigationDelegate = self
         childWV.uiDelegate = self

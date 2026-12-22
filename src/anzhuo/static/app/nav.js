@@ -62,7 +62,7 @@ function wireFeedScroll(feed, initialTop) {
   const fitDock = () => {
     if (!dock || !ta) return;
     const activeInBox = !!(box && box.contains(document.activeElement));
-    const idle = !ta.value && !activeInBox && !dockHeld && !document.querySelector('.wmenu') && (!thumbs || thumbs.hidden) && (!warn || warn.hidden) && !$('#send .spin');
+    const idle = !ta.value && !activeInBox && !dockHeld && !document.querySelector('.wmenu, .mmenu') && (!thumbs || thumbs.hidden) && (!warn || warn.hidden) && !$('#send .spin');
     const wantSlim = !stick && idle && scrollGap(feed) > (dock.classList.contains('slim') ? 120 : 240);
     if (dock.classList.contains('slim') !== wantSlim) dock.classList.toggle('slim', wantSlim);
   };
@@ -222,10 +222,11 @@ function openSession(num, fromPop, view, hit = null, instant = false) {
   const main = $('#main'), ek = engKey(s.engine);
   if (ek) main.dataset.engine = ek; else delete main.dataset.engine;
   main.innerHTML = `<div class="head"><button class="icon-btn back" id="back" aria-label="打开侧栏">${ICON.drawer}</button>
-      <div class="head-mid"><span class="mpw" id="mpw"></span><span id="hst" hidden></span></div><div class="head-right"><button class="icon-btn head-new" id="headNew" title="新对话" aria-label="新对话">${ICON.compose}</button><button hidden class="icon-btn head-new" id="turnToggle" aria-label="翻阅提问" title="翻阅提问与目录" aria-controls="turnBar" aria-expanded="false">${ICON.list}</button><span id="usageBox"></span><span id="headActs"></span></div></div>
+      <div class="head-mid"><button type="button" class="head-title" id="headTitle" title="对话操作"><span class="ht-text">${esc(s.name || '#' + num)}</span>${ICON.chev}</button><span id="hst" hidden></span></div><div class="head-right"><button class="icon-btn head-new" id="headNew" title="新对话" aria-label="新对话">${ICON.compose}</button><button hidden class="icon-btn head-new" id="turnToggle" aria-label="翻阅提问" title="翻阅提问与目录" aria-controls="turnBar" aria-expanded="false">${ICON.list}</button><span id="usageBox"></span><span id="headActs"></span></div></div>
     <div class="feed" id="feed"><div class="col" id="col"><div class="note">读取中…</div></div></div>
     ${composerHTML('说点什么…')}`;
   $('#back').onclick = () => openDrawer();
+  $('#headTitle').onclick = () => rowMenu(num);
   $('#headNew').onclick = () => openNew();
   if (instant && single) {
     app.classList.add('nav-instant');
@@ -316,22 +317,24 @@ function goList(instant = false) {
   setTimeout(connectEvents);
 }
 
-// 手机 / 窄屏 Push 侧边抽屉双向 1:1 跟手拖拽（对标 ChatGPT iOS，纯 GPU 合成 + 速度感知 + 随时可打断）
+// 手机 / 窄屏 Push 侧边抽屉双向 1:1 跟手拖拽（对标 ChatGPT iOS 2026 毛玻璃景深绽放 + 柔滑入场，纯 GPU 合成 + 速度感知 + 随时可打断）
 (() => {
   const app = $('#app'), main = $('#main'), side = $('.side'), scrim = $('#sideScrim'), cover = $('#drawerCover');
   if (!app || !main || !side) return;
+  const dock = () => side.querySelector('.side-dock');
   let mode = '', tracking = false, dragging = false, finishing = false;
   let startX = 0, startY = 0, dragBaseX = 0, baseP = 0, lastX = 0, lastT = 0, vx = 0, dw = 320;
   let rafId = 0, pendingP = 0, settleTimer = 0, settleHandler = null;
   const clamp01 = v => v < 0 ? 0 : v > 1 ? 1 : v;
-  const drawerW = () => Math.max(1, side.getBoundingClientRect().width || Math.min((app.clientWidth || innerWidth) * 0.82, 336));
-  const currentMainX = () => {
-    const tr = getComputedStyle(main).transform;
-    if (!tr || tr === 'none') return app.classList.contains('in') ? 0 : drawerW();
-    try { return new DOMMatrixReadOnly(tr).m41 || 0; } catch (_) {
-      const m = tr.match(/matrix\([^,]+,[^,]+,[^,]+,[^,]+,\s*([^,]+)/);
-      return m ? parseFloat(m[1]) || 0 : 0;
+  const setImp = (el, prop, val) => el && el.style.setProperty(prop, val, 'important');
+  const clrImp = (el, ...props) => { if (el) for (const k of props) el.style.removeProperty(k); };
+  const drawerW = () => Math.max(1, side.getBoundingClientRect().width || app.clientWidth || innerWidth || 360);
+  const currentOpenP = () => {
+    if (scrim) {
+      const op = parseFloat(getComputedStyle(scrim).opacity);
+      if (Number.isFinite(op)) return clamp01(op);
     }
+    return app.classList.contains('in') ? 0 : 1;
   };
   const blocked = t => !!document.querySelector('.lightbox,.amenu,.sheet,.mmenu,.wmenu')
     || !!t?.closest?.('.mp-rail,input[type="range"]');
@@ -345,27 +348,38 @@ function goList(instant = false) {
   };
   const cancelSettle = () => {
     if (settleTimer) { clearTimeout(settleTimer); settleTimer = 0; }
-    if (settleHandler) { main.removeEventListener('transitionend', settleHandler); settleHandler = null; }
+    if (settleHandler) { side.removeEventListener('transitionend', settleHandler); settleHandler = null; }
     finishing = false;
   };
   const clearInline = () => {
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
-    main.style.transform = ''; main.style.transition = '';
-    side.style.transform = ''; side.style.transition = '';
-    if (scrim) { scrim.style.opacity = ''; scrim.style.transition = ''; }
-    if (cover) { cover.style.transform = ''; cover.style.transition = ''; cover.style.opacity = ''; }
+    clrImp(main, 'transform', 'filter', 'transition');
+    clrImp(side, 'transform', 'opacity', 'filter', 'visibility', 'transition');
+    clrImp(dock(), 'transform', 'opacity', 'transition');
+    clrImp(scrim, 'opacity', 'transition');
+    clrImp(cover, 'opacity', 'transition');
     app.classList.remove('nav-dragging');
   };
-  // 全程仅操作纯 GPU 属性 transform / opacity，绝不触碰 border-radius 或 box-shadow 避免掉帧
+  // 真实连续高斯虚化 + 柔光雾面绽放 + 侧栏柔焦滑入显影 + 底部双胶囊原地柔升
   const paintProgress = p => {
-    const x = p * dw;
-    main.style.transform = `translate3d(${x.toFixed(2)}px,0,0)`;
-    side.style.transform = `translate3d(${(-14 * (1 - p)).toFixed(3)}%,0,0)`;
-    if (scrim) scrim.style.opacity = (1 - p).toFixed(3);
-    if (cover) {
-      cover.style.transform = `translate3d(${x.toFixed(2)}px,0,0)`;
-      cover.style.opacity = p.toFixed(3);
+    const k = clamp01(p);
+    const scrimOp = clamp01(k * 1.16);
+    const sideOp = clamp01((k - 0.06) / 0.72);
+    const dockOp = clamp01((k - 0.14) / 0.68);
+    const sideBlur = sideOp >= 0.98 ? 'none' : `blur(${(4 * (1 - sideOp)).toFixed(2)}px)`;
+    setImp(main, 'transform', `translate3d(0,0,0) scale(${(1 - 0.035 * k).toFixed(4)})`);
+    setImp(main, 'filter', `blur(${(22 * k).toFixed(1)}px)`);
+    setImp(side, 'visibility', 'visible');
+    setImp(side, 'transform', `translate3d(${(-22 * (1 - k)).toFixed(3)}%,0,0)`);
+    setImp(side, 'opacity', sideOp.toFixed(3));
+    setImp(side, 'filter', sideBlur);
+    const d = dock();
+    if (d) {
+      setImp(d, 'transform', `translate3d(${(10 * (1 - k)).toFixed(2)}px,${(14 * (1 - k)).toFixed(2)}px,0) scale(${(0.92 + 0.08 * k).toFixed(4)})`);
+      setImp(d, 'opacity', dockOp.toFixed(3));
     }
+    if (scrim) setImp(scrim, 'opacity', scrimOp.toFixed(3));
+    if (cover) setImp(cover, 'opacity', k.toFixed(3));
   };
   const scheduleProgress = p => {
     pendingP = p;
@@ -376,12 +390,13 @@ function goList(instant = false) {
     cancelSettle();
     endNavAnim();
     dw = drawerW();
-    const pNow = clamp01(currentMainX() / dw);
+    const pNow = currentOpenP();
     app.classList.add('nav-dragging');
-    main.style.transition = 'none';
-    side.style.transition = 'none';
-    if (scrim) scrim.style.transition = 'none';
-    if (cover) cover.style.transition = 'none';
+    setImp(main, 'transition', 'none');
+    setImp(side, 'transition', 'none');
+    setImp(dock(), 'transition', 'none');
+    setImp(scrim, 'transition', 'none');
+    setImp(cover, 'transition', 'none');
     paintProgress(pNow);
     return pNow;
   };
@@ -390,14 +405,15 @@ function goList(instant = false) {
     const dist = open ? 1 - p : p;
     const speed = Math.abs(vel);
     const ms = speed > 0.45
-      ? Math.max(150, Math.min(220, Math.round((dist * dw) / Math.max(0.95, speed) * 0.72 + 85)))
-      : Math.max(185, Math.min(300, Math.round(185 + dist * 115)));
+      ? Math.max(165, Math.min(240, Math.round((dist * dw) / Math.max(0.95, speed) * 0.72 + 90)))
+      : Math.max(210, Math.min(340, Math.round(210 + dist * 130)));
     const curve = `${ms}ms cubic-bezier(.22,1,.36,1)`;
     finishing = true;
-    main.style.transition = `transform ${curve}`;
-    side.style.transition = `transform ${curve}`;
-    if (scrim) scrim.style.transition = `opacity ${curve}`;
-    if (cover) cover.style.transition = `transform ${curve}, opacity ${curve}`;
+    setImp(main, 'transition', `transform ${curve}, filter ${curve}`);
+    setImp(side, 'transition', `transform ${curve}, opacity ${Math.round(ms * 0.8)}ms ease, filter ${Math.round(ms * 0.82)}ms ease`);
+    setImp(dock(), 'transition', `transform ${curve}, opacity ${Math.round(ms * 0.78)}ms ease`);
+    setImp(scrim, 'transition', `opacity ${curve}`);
+    setImp(cover, 'transition', `opacity ${Math.round(ms * 0.8)}ms ease`);
     paintProgress(open ? 1 : 0);
     let done = false;
     const cleanup = () => {
@@ -408,9 +424,9 @@ function goList(instant = false) {
       clearInline();
       requestAnimationFrame(() => app.classList.remove('nav-instant'));
     };
-    settleHandler = e => { if (e.target === main && e.propertyName === 'transform') cleanup(); };
-    main.addEventListener('transitionend', settleHandler);
-    settleTimer = setTimeout(cleanup, ms + 50);
+    settleHandler = e => { if (e.target === side && e.propertyName === 'transform') cleanup(); };
+    side.addEventListener('transitionend', settleHandler);
+    settleTimer = setTimeout(cleanup, ms + 60);
   };
   const trackVelocity = x => {
     const now = performance.now(), dt = now - lastT;
@@ -424,7 +440,7 @@ function goList(instant = false) {
   };
   const effectiveVx = () => (performance.now() - lastT > 95 ? 0 : vx);
 
-  // 手势 A：在主视图向右滑拉出侧边抽屉（支持动画中途打断无缝接管，0px 零跳变起步）
+  // 手势 A：在主视图向右滑拉出毛玻璃侧栏（支持动画中途打断无缝接管，0px 零跳变起步）
   main.addEventListener('touchstart', e => {
     if (!isSinglePane() || e.touches.length !== 1) return;
     const isOpenOrMoving = !app.classList.contains('in') || finishing || navAnimating;
@@ -435,7 +451,7 @@ function goList(instant = false) {
     mode = 'open'; tracking = true; dragging = false;
     startX = lastX = dragBaseX = t.clientX; startY = t.clientY; lastT = performance.now(); vx = 0;
     dw = drawerW();
-    baseP = finishing || navAnimating ? clamp01(currentMainX() / dw) : 0;
+    baseP = finishing || navAnimating ? currentOpenP() : 0;
   }, {passive: true});
   main.addEventListener('touchmove', e => {
     if (!tracking || mode !== 'open') return;
@@ -453,7 +469,7 @@ function goList(instant = false) {
     }
     if (e.cancelable) e.preventDefault();
     trackVelocity(t.clientX);
-    const p = clamp01(baseP + (t.clientX - dragBaseX) / dw);
+    const p = clamp01(baseP + (t.clientX - dragBaseX) / (dw * 0.85));
     scheduleProgress(p);
   }, {passive: false});
   const finishOpen = cancelled => {
@@ -461,14 +477,14 @@ function goList(instant = false) {
     tracking = false;
     if (!dragging) return;
     dragging = false;
-    const p = clamp01(baseP + (lastX - dragBaseX) / dw), vel = effectiveVx();
-    const commit = !cancelled && (p >= 0.30 || (p > 0.06 && vel > 0.28));
+    const p = clamp01(baseP + (lastX - dragBaseX) / (dw * 0.85)), vel = effectiveVx();
+    const commit = !cancelled && (p >= 0.28 || (p > 0.06 && vel > 0.26));
     settle(commit, p, vel);
   };
   main.addEventListener('touchend', () => finishOpen(false), {passive: true});
   main.addEventListener('touchcancel', () => finishOpen(true), {passive: true});
 
-  // 手势 B：点击右侧露出画布立即收起；在露边或侧栏任意区域（含对话列表，仅避开横向分类条与输入框）向左滑 1:1 跟手拉回对话页
+  // 手势 B：在侧栏任意区域（避开横向分类条与输入框）或 iPad 露边向左滑 1:1 逆向收回毛玻璃侧栏
   let coverMoved = false;
   const beginCloseTouch = (e, fromSide) => {
     if (!isSinglePane() || e.touches.length !== 1) return;
@@ -479,7 +495,7 @@ function goList(instant = false) {
     mode = 'close'; tracking = true; dragging = false;
     startX = lastX = dragBaseX = t.clientX; startY = t.clientY; lastT = performance.now(); vx = 0;
     dw = drawerW();
-    baseP = finishing || navAnimating ? clamp01(currentMainX() / dw) : 1;
+    baseP = finishing || navAnimating ? currentOpenP() : 1;
   };
   const moveCloseTouch = (e, fromSide) => {
     if (!tracking || mode !== 'close') return;
@@ -498,7 +514,7 @@ function goList(instant = false) {
     }
     if (e.cancelable) e.preventDefault();
     trackVelocity(t.clientX);
-    const p = clamp01(baseP + (t.clientX - dragBaseX) / dw);
+    const p = clamp01(baseP + (t.clientX - dragBaseX) / (dw * 0.85));
     scheduleProgress(p);
   };
   const finishClose = cancelled => {
@@ -506,8 +522,8 @@ function goList(instant = false) {
     tracking = false;
     if (!dragging) return;
     dragging = false;
-    const p = clamp01(baseP + (lastX - dragBaseX) / dw), vel = effectiveVx();
-    const commitClose = !cancelled && (p <= 0.70 || (p < 0.94 && vel < -0.28));
+    const p = clamp01(baseP + (lastX - dragBaseX) / (dw * 0.85)), vel = effectiveVx();
+    const commitClose = !cancelled && (p <= 0.72 || (p < 0.94 && vel < -0.26));
     settle(!commitClose, p, vel);
   };
   if (cover) {

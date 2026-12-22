@@ -121,6 +121,24 @@ CODEX_RULES = ("需要用户在几个方案里选时，第一行写“要你定�
 GEMINI_READABLE_RULES = ""
 
 
+def typography_rules(runner: "Runner", s: "Session") -> str:
+    """仅主账号显式启用，避免将个人规范传给受限账号。"""
+    if getattr(s, "owner", None) != "admin" or getattr(s, "root", None):
+        return ""
+    if getattr(s, "engine", "") not in ("codex", "gemini"):
+        return ""
+    path = getattr(getattr(runner, "cfg", None), "typography_file", "")
+    if not path:
+        return ""
+    try:
+        rules = Path(path).expanduser().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return ""
+    if not rules:
+        return ""
+    return "\n\n仅在制作含中文的视觉作品时遵循以下排版规范，用户当次明确要求优先。普通聊天无需套用。\n" + rules
+
+
 def codex_instructions(language: str = "简体中文", extra: str = "") -> str:
     lang = f"回复一律用{language}，工作进度步骤标题也用{language}；专有名词、代码、命令、路径保持原样。" if language else ""
     return (lang + CODEX_RULES + (" " + extra.strip() if extra.strip() else "")).strip()
@@ -128,11 +146,16 @@ def codex_instructions(language: str = "简体中文", extra: str = "") -> str:
 
 IMG_EXT = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 # 回复里写成下载链接的本机文件，这几类当作要交给你的（源码、说明文档之类的链接只是出处，不发）
-GIVE_EXT = IMG_EXT + (".zip", ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv", ".pptx", ".ppt", ".mp4", ".mov", ".mp3", ".7z", ".tar", ".gz")
+GIVE_EXT = IMG_EXT + (
+    ".zip", ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv", ".pptx", ".ppt",
+    ".mp4", ".mov", ".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".webm",
+    ".7z", ".tar", ".gz",
+)
 LINK = re.compile(r"\[([^\]]+)\]\((file://[^\n)]+|/[^)\s]+|~/[^)\s]+|[A-Za-z]:[\\/][^)\s]+)\)", re.I)
 HANDOFF_LINE = re.compile(r"^\s*交给你[:：]\s*(.*)$")
+HANDOFF_NEXT_PATH = re.compile(r"(?:[,，、;；\s]+)(?=[`'\"]?(?:file://|/|~/|[A-Za-z]:[\\/]))", re.I)
 WEB_EXT = (".html", ".htm")
-MEDIA_EXT = (".mp4", ".mov", ".mp3")
+MEDIA_EXT = (".mp4", ".mov", ".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".webm")
 ATTACHMENT_MARKDOWN = re.compile(
     r"(?P<code>^ {0,3}(?P<fence>`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}(?P=fence)[`~]*[ \t]*$|\Z)"
     r"|(?P<ticks>`+)[^\n]*?(?P=ticks))"
@@ -255,14 +278,36 @@ def handoff(text: str, cwd: str) -> tuple[str, list[str], list[str]]:
                 return f"**{label}**"
         return markup
 
+    def take_handoff_line(rest: str) -> None:
+        raw = rest.strip()
+        if not raw:
+            return
+        if take(raw):
+            return
+        # 多个绝对/URL 路径：只在分隔符后紧跟新路径起点时拆分，保留文件名中的空格、顿号、逗号等字符
+        parts = [p.strip() for p in HANDOFF_NEXT_PATH.split(raw) if p.strip()]
+        if len(parts) > 1:
+            for part in parts:
+                if not take(part):
+                    for sub in re.split(r"[,，、;；]+", part):
+                        sub = sub.strip()
+                        if sub and not take(sub):
+                            for tok in sub.split():
+                                take(tok)
+            return
+        # 相对路径或其他写法：先按顿号/逗号/分号拆（保留空格），拆不出再按空白拆
+        for sub in re.split(r"[,，、;；]+", raw):
+            sub = sub.strip()
+            if sub and not take(sub):
+                for tok in sub.split():
+                    take(tok)
+
     text = replace_attachment_links(text, register)
     keep = []
     for line in text.splitlines():
         m = HANDOFF_LINE.match(line)
         if m:
-            for raw in re.split(r"[,，、;；\s]+", m.group(1)):
-                if raw:
-                    take(raw)
+            take_handoff_line(m.group(1))
             continue
         keep.append(line)
     return "\n".join(keep).strip(), imgs, files

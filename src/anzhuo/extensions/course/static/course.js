@@ -25,15 +25,16 @@
     if (!el && $('#extSide')) { el = document.createElement('div'); el.id = 'courses'; $('#extSide').appendChild(el); }
     return el;
   }
+  const ICON_COURSE = '<svg class="cic" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="3.5" width="16" height="17" rx="2.5"/><path d="M8.5 3.5v17"/></svg>';
+  const ICON_LIB = '<svg class="cic" viewBox="0 0 24 24" aria-hidden="true"><rect x="3.5" y="3.5" width="7" height="7" rx="2"/><rect x="13.5" y="3.5" width="7" height="7" rx="2"/><rect x="3.5" y="13.5" width="7" height="7" rx="2"/><rect x="13.5" y="13.5" width="7" height="7" rx="2"/></svg>';
   function renderCourses(query) {
     const el = box();
     if (!el) return;
     const cs = courses.slice(0, query ? 0 : 2);
     el.innerHTML = cs.length ? `<button class="course-toggle" aria-expanded="${!folded}" aria-controls="courseCards"><span>课</span>${ICON.chev}</button><div id="courseCards" ${folded ? 'hidden' : ''}>` + cs.map(c =>
-      `<div class="ccard ${c.status || 'none'} ${c.dirty && !['running', 'queued', 'awaiting'].includes(c.status) ? 'dirty' : ''}"><button class="cgo" data-n="${c.num || ''}" data-d="${esc(c.dir)}">
-        <span class="tx"><div class="nm">${esc(c.title)}</div></span></button>
+      `<div class="ccard ${c.status || 'none'} ${c.dirty && !['running', 'queued', 'awaiting'].includes(c.status) ? 'dirty' : ''}"><button class="cgo" data-n="${c.num || ''}" data-d="${esc(c.dir)}">${ICON_COURSE}<span class="tx"><div class="nm">${esc(c.title)}</div></span></button>
         <a class="cplay" href="${esc(c.url)}" target="_blank" title="试课" aria-label="试课">${ICON.play}</a></div>`).join('')
-      + (drafts.length > cs.length ? `<button class="call" id="callBtn">${ICON.list}<span>课程库 · 全部 ${drafts.length} 节</span></button>` : '') + '</div>' : '';
+      + (drafts.length > cs.length ? `<button class="call" id="callBtn">${ICON_LIB}<span>课程库 · 全部 ${drafts.length} 节</span></button>` : '') + '</div>' : '';
     const toggle = el.querySelector('.course-toggle');
     if (toggle) toggle.onclick = () => { folded = !folded; try { localStorage.setItem('coursesFolded', folded ? '1' : '0'); } catch (e) {} renderCourses(query); };
     el.querySelectorAll('.cgo').forEach(b => b.onclick = () => b.dataset.n ? openSession(+b.dataset.n) : openNew(false, 'c:' + b.dataset.d));
@@ -72,7 +73,10 @@
     const cs = drafts.filter(c => libMatch(c, q));
     if (!cs.length) return null;
     return {html: `<div class="label">课（${cs.length}）</div>` + cs.slice(0, 5).map(libRow).join(''),
-            wire: () => $('#list').querySelectorAll('.cgo.lib').forEach(b => b.onclick = () => goCourse(b))};
+            wire: (root = $('#list')) => (root || $('#list')).querySelectorAll('.cgo.lib').forEach(b => b.onclick = () => {
+              if (typeof saveRecentSearch === 'function' && typeof query === 'string' && query) saveRecentSearch(query);
+              goCourse(b, () => { if (typeof closeSearch === 'function') closeSearch(true); });
+            })};
   });
 
   // 试课链接：标上是哪门课；这门课你在试课页反馈过、这条回复是反馈之后改的，就直接跳回你反馈的那一屏

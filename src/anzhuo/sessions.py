@@ -315,7 +315,10 @@ class Runner:
         # 正在压缩的那一轮不插话（插进去可能被压缩吞掉），排到压完之后；能不能插、怎么插由引擎定
         # 真人在同一入口补图或补文字时，每条消息独立判断能否用于记忆。
         same_human_channel = turn and turn.via == job.via and job.via in ("web", "dingtalk")
-        if (not job.model_override and turn and (not turn.claude_choice or (
+        # 试课页会显式传递所选型号。同一型号、同一思考深度的补充可以直接插话。
+        feedback = (s.engine == "claude" and job.via == "feedback" and turn
+                    and turn.claude_choice is not None and turn.claude_choice == job.claude_choice)
+        if ((not job.model_override or feedback) and turn and (not turn.claude_choice or (
                 turn.claude_choice == job.claude_choice and not self.queued(s.num)))
                 and (same_human_channel or job.personal == bool(turn.memory_inputs))
                 and turn.accepting and not turn.interrupted and job.text != COMPACT

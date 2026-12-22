@@ -1,12 +1,13 @@
 function composerHTML(ph, opts = {}) {
   const kbBtn = `<button class="icon-btn phone-keyboard" id="phoneKeyboard" title="收起键盘" aria-label="收起键盘"><svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="12" rx="2"/><path d="M7 7h1m3 0h1m3 0h1M7 11h10m-8 8 3 3 3-3"/></svg></button>`;
+  const attachHTML = `<label class="icon-btn attach-btn" title="图片或文件" aria-label="添加图片或文件">${ICON.plus}<input type="file" multiple id="file" hidden></label>`;
   if (opts.home) {
     return `<div class="dock"><div class="composer composer-home"><div class="relay" id="relay" hidden></div><div class="hint" id="hint" hidden></div><div class="cwarn" id="warn" hidden></div><div class="thumbs" id="thumbs" hidden></div>
       <div class="composer-input"><textarea id="ta" rows="1" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${esc(ph)}"></textarea></div>
-      <div class="composer-foot"><div class="composer-tools"><button class="icon-btn phone-list" id="phoneList" hidden title="返回对话列表" aria-label="返回对话列表">${ICON.back}</button><label class="icon-btn attach-btn" title="图片或文件" aria-label="添加图片或文件">${ICON.plus}<input type="file" multiple id="file" hidden></label><div class="wbar" id="wbar"></div></div><div class="composer-acts">${kbBtn}<button class="send" id="send" disabled title="发送">${ICON.up}</button></div></div></div></div>`;
+      <div class="composer-foot">${attachHTML}<div class="composer-tools"><button class="icon-btn phone-list" id="phoneList" hidden title="返回对话列表" aria-label="返回对话列表">${ICON.back}</button><div class="wbar" id="wbar"></div></div><div class="composer-acts"><span class="mpw" id="mpw"></span>${kbBtn}<button class="send" id="send" disabled title="发送">${ICON.up}</button></div></div></div></div>`;
   }
   return `<div class="dock"><div class="jump-wrap"><button class="jump" id="jump" title="回到底部" aria-label="回到底部">${ICON.down}</button></div><div class="quick" id="quick" hidden></div><div class="composer"><div class="relay" id="relay" hidden></div><div class="hint" id="hint" hidden></div><div class="cwarn" id="warn" hidden></div><div class="thumbs" id="thumbs" hidden></div>
-    <div class="composer-bar"><button class="icon-btn phone-list" id="phoneList" hidden title="返回对话列表" aria-label="返回对话列表">${ICON.back}</button><label class="icon-btn attach-btn" title="图片或文件" aria-label="添加图片或文件">${ICON.plus}<input type="file" multiple id="file" hidden></label><textarea id="ta" rows="1" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${esc(ph)}"></textarea>${kbBtn}<button class="send" id="send" disabled title="发送">${ICON.up}</button></div></div></div>`;
+    <div class="composer-bar"><button class="icon-btn phone-list" id="phoneList" hidden title="返回对话列表" aria-label="返回对话列表">${ICON.back}</button>${attachHTML}<textarea id="ta" rows="1" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="${esc(ph)}"></textarea><span class="mpw" id="mpw"></span>${kbBtn}<button class="send" id="send" disabled title="发送">${ICON.up}</button></div></div></div>`;
 }
 
 // 选模型和思考深度：清透玻璃浮岛 + 滑动镜面胶囊 + 远窗光轨深度尺。
@@ -279,30 +280,47 @@ function renderModel(st, onPick, isNew) {
     };
   }
 }
-// 模型与思考深度浮岛锚定在顶栏正下方，自动避开左右边界和底部可见视口。
+// 模型与思考深度浮岛：在输入框中默认向上展开（空间不足自动向下），并自动贴边对齐视口边界。
 function fitModelMenu(m) {
   if (!m) return;
   const vv = window.visualViewport;
-  const viewportTop = vv?.offsetTop ?? 0;
-  const headerBottom = m.closest('.main')?.querySelector('.head')?.getBoundingClientRect().bottom ?? 58;
-  const top = Math.max(viewportTop + 8, headerBottom + 4);
-  const bottom = viewportTop + (vv?.height ?? innerHeight) - 12;
-  const avail = Math.max(160, bottom - top);
+  const vTop = vv?.offsetTop ?? 0;
+  const vHeight = vv?.height ?? innerHeight;
+  const main = $('#main')?.getBoundingClientRect() || {left: 0, right: innerWidth, top: vTop, bottom: vTop + vHeight};
+  const headerBottom = m.closest('.main')?.querySelector('.head')?.getBoundingClientRect().bottom ?? (vTop + 56);
+  const safeTop = Math.max(vTop + 8, headerBottom + 4);
+  const safeBottom = Math.min(main.bottom, vTop + vHeight) - 10;
+  const anchor = m.parentElement.getBoundingClientRect();
+  const inComposer = !!m.closest('.composer');
+  const above = Math.max(0, anchor.top - 10 - safeTop);
+  const below = Math.max(0, safeBottom - anchor.bottom - 10);
+  const need = Math.min(m.scrollHeight || 360, 380);
+  const openUp = inComposer ? (above >= Math.min(need, 220) || above >= below) : (below < Math.min(need, 220) && above > below);
+  const avail = Math.max(160, openUp ? above : below);
+  m.dataset.dir = openUp ? 'up' : 'down';
   if (getComputedStyle(m).position === 'fixed') {
-    m.style.top = `${top}px`;
-    m.style.bottom = 'auto';
+    if (openUp) {
+      const bottomPx = Math.max(12, innerHeight - anchor.top + 16);
+      m.style.top = 'auto';
+      m.style.bottom = `${bottomPx}px`;
+    } else {
+      m.style.top = `${Math.max(safeTop, anchor.bottom + 12)}px`;
+      m.style.bottom = 'auto';
+    }
     m.style.maxHeight = `${avail}px`;
     return;
   }
-  const main = $('#main')?.getBoundingClientRect() || {left: 0, right: innerWidth};
-  const anchor = m.parentElement.getBoundingClientRect();
   const width = Math.min(336, Math.max(240, main.right - main.left - 24));
-  const shift = Math.min(0, main.right - 12 - (anchor.left + width));
+  const minLeft = main.left + 12;
+  const maxLeft = main.right - 12 - width;
+  const idealLeft = inComposer ? (anchor.right - width) : anchor.left;
+  const targetLeft = Math.max(minLeft, Math.min(maxLeft, idealLeft));
   Object.assign(m.style, {
-    top: 'calc(100% + 10px)',
-    bottom: 'auto',
-    left: `${shift}px`,
+    top: openUp ? 'auto' : 'calc(100% + 12px)',
+    bottom: openUp ? 'calc(100% + 14px)' : 'auto',
+    left: `${targetLeft - anchor.left}px`,
     right: 'auto',
+    width: `${width}px`,
     maxHeight: `${avail}px`,
   });
 }
@@ -319,5 +337,7 @@ function headStatus() {
   if (main) { if (ek) main.dataset.engine = ek; else delete main.dataset.engine; }
   el.className = s.status;
   el.textContent = s.cwd.split('/').filter(Boolean).pop() || s.cwd;
+  const ht = $('#headTitle .ht-text');
+  if (ht && s.name && ht.textContent !== s.name) ht.textContent = s.name;
 }
 

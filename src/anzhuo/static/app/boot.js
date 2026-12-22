@@ -124,17 +124,26 @@ const boot = async () => {
     const openedShortcut = openedNotice ? false : openShortcutNew();
     resumeConnection(!(openedNotice || openedShortcut));
   });
-  // 键盘：⌘K 搜对话，⌘⇧O / ⌘N 新对话，⌘↑ ⌘↓ 上一个 / 下一个对话，Esc 回列表（手机上没键盘就用不到）
+  // 键盘：⌘K 独立搜索层，⌘⇧O / ⌘N 新对话，⌘↑ ⌘↓ 上一个 / 下一个对话，Esc 关闭搜索
   addEventListener('keydown', e => {
+    const openDialog = document.querySelector('.sheet,.amenu,.lightbox,.modal,[role=dialog]:not([hidden])');
     if (!e.metaKey && !e.ctrlKey && !e.altKey && !e.isComposing && !e.defaultPrevented && e.key.length === 1 && !coarsePhone()) {   // 焦点不在输入框时直接打字：落进输入框
       const ta = $('#ta'), t = e.target;
-      if (ta && t !== ta && !(t.closest && t.closest('input,textarea,select,[contenteditable],button,a,.sheet,.amenu,.lightbox,.modal,[role=dialog]')) && !document.querySelector('.sheet,.amenu,.lightbox,.modal,[role=dialog]')) ta.focus({preventScroll: true});
+      if (ta && t !== ta && !(t.closest && t.closest('input,textarea,select,[contenteditable],button,a,.sheet,.amenu,.lightbox,.modal,[role=dialog]:not([hidden])')) && !openDialog) ta.focus({preventScroll: true});
       return;
     }
-    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.isComposing || e.defaultPrevented || document.querySelector('.sheet,.amenu,.lightbox,[role=dialog]')) return;
+    if (!(e.metaKey || e.ctrlKey) || e.altKey || e.isComposing || e.defaultPrevented) return;
     const k = e.key.toLowerCase();
-    if (k === 'k') { e.preventDefault(); if (isSinglePane() && $('#app').classList.contains('in')) openDrawer(); $('#q').focus(); $('#q').select(); }
-    else if (k === 'n' || (k === 'o' && e.shiftKey)) { e.preventDefault(); openNew(); }
+    if (k === 'k') {
+      const otherDialog = document.querySelector('.sheet,.amenu,.lightbox,.modal,[role=dialog]:not([hidden]):not(#searchOverlay)');
+      if (otherDialog) return;
+      e.preventDefault();
+      if (typeof isSearchOpen === 'function' && isSearchOpen()) closeSearch(true);
+      else if (typeof openSearch === 'function') openSearch(true);
+      return;
+    }
+    if (openDialog) return;
+    if ((k === 'n' && !e.shiftKey) || (k === 'o' && e.shiftKey)) { e.preventDefault(); openNew(); }
     else if (k === 'arrowup' || k === 'arrowdown') {
       if (e.target.closest('input,textarea,select,[contenteditable]')) return;
       const nums = [...document.querySelectorAll('#list .item[data-n]')].map(b => +b.dataset.n); if (!nums.length) return;
@@ -158,7 +167,7 @@ if (document.readyState === 'loading') document.addEventListener('DOMContentLoad
   const width = Number(read('sidebar'));
   if (width >= 240 && width <= 420) root.style.setProperty('--sidebar-width', width + 'px');
   const bar = document.createElement('div'); bar.className = 'desktop-tools';
-  bar.innerHTML = `<button id="workspaceToggle" title="收起侧栏（⌘⇧L）" aria-label="收起侧栏" aria-expanded="true">${ICON.drawer}</button>`;
+  bar.innerHTML = `<button id="workspaceToggle" title="收起侧栏（⌘⇧L）" aria-label="收起侧栏" aria-expanded="true">${ICON.sidebar || ICON.drawer}</button>`;
   app.appendChild(bar);
   const toggle = () => {
     if (tablet && innerWidth < 1000) { if ($('#app').classList.contains('in')) openDrawer(); else closeDrawer(); return; }
@@ -173,7 +182,8 @@ if (document.readyState === 'loading') document.addEventListener('DOMContentLoad
     const previous = document.activeElement;
     const el = document.createElement('div'); el.className = 'sheet desktop-dialog'; el.id = 'desktopDialog';
     el.setAttribute('role', 'dialog'); el.setAttribute('aria-modal', 'true'); el.setAttribute('aria-labelledby', 'desktopTitle');
-    el.innerHTML = `<div class="box"><h2 id="desktopTitle">${tablet ? 'iPad 使用' : '桌面使用'}</h2><p>拖动侧栏右边缘调整宽度，双击恢复。文件和截图可拖进对话，截图也可直接粘贴。</p><label class="send-preference"><input type="checkbox" ${root.classList.contains('command-send') ? 'checked' : ''}>用 ⌘Enter 发送，Enter 换行</label><p>默认 Enter 发送，⌘Enter 或 Shift Enter 换行；可在这里切换。${tablet ? '窄窗口返回列表可保留草稿。' : ''}此设置只保存在当前浏览器。</p><dl><dt>搜索对话</dt><dd>⌘K</dd><dt>新建对话</dt><dd>⌘⇧O</dd><dt>收起 / 展开侧栏</dt><dd>⌘⇧L</dd><dt>上 / 下一个对话</dt><dd>⌘↑ / ⌘↓（输入框外）</dd><dt>回到输入框</dt><dd>⌘⇧I</dd><dt>桌面使用帮助</dt><dd>⌘/</dd></dl><button>关闭</button></div>`;
+    const macExtra = root.classList.contains('macos-app') ? '<dt>新建窗口</dt><dd>⌘⇧N</dd><dt>在新窗口打开对话</dt><dd>⌘ + 点击</dd>' : '';
+    el.innerHTML = `<div class="box"><h2 id="desktopTitle">${tablet ? 'iPad 使用' : '桌面使用'}</h2><p>拖动侧栏右边缘调整宽度，双击恢复。文件和截图可拖进对话，截图也可直接粘贴。</p><label class="send-preference"><input type="checkbox" ${root.classList.contains('command-send') ? 'checked' : ''}>用 ⌘Enter 发送，Enter 换行</label><p>默认 Enter 发送，⌘Enter 或 Shift Enter 换行；可在这里切换。${tablet ? '窄窗口返回列表可保留草稿。' : ''}此设置只保存在当前浏览器。</p><dl><dt>搜索对话</dt><dd>⌘K</dd><dt>新建对话</dt><dd>⌘⇧O</dd>${macExtra}<dt>收起 / 展开侧栏</dt><dd>⌘⇧L</dd><dt>上 / 下一个对话</dt><dd>⌘↑ / ⌘↓（输入框外）</dd><dt>回到输入框</dt><dd>⌘⇧I</dd><dt>桌面使用帮助</dt><dd>⌘/</dd></dl><button>关闭</button></div>`;
     document.body.appendChild(el);
     const close = () => { el.remove(); if (previous?.isConnected) previous.focus(); };
     el.querySelector('input').onchange = e => { root.classList.toggle('command-send', e.target.checked); save('commandSend2', e.target.checked); };
@@ -202,11 +212,11 @@ if (document.readyState === 'loading') document.addEventListener('DOMContentLoad
   grip.onpointerup = stop; grip.onlostpointercapture = stop; grip.ondblclick = () => resize(tablet ? 280 : 320);
   grip.onkeydown = e => { if (['ArrowLeft', 'ArrowRight'].includes(e.key)) { e.preventDefault(); resize(parseInt(getComputedStyle(root).getPropertyValue('--sidebar-width') || '320') + (e.key === 'ArrowLeft' ? -16 : 16)); } };
   addEventListener('keydown', e => {
-    if (!desktop() || e.isComposing || !(e.metaKey || e.ctrlKey) || e.altKey || document.querySelector('.sheet,.amenu,.lightbox,[role=dialog]')) return;
+    if (!desktop() || e.isComposing || !(e.metaKey || e.ctrlKey) || e.altKey || document.querySelector('.sheet,.amenu,.lightbox,[role=dialog]:not([hidden])')) return;
     const k = e.key.toLowerCase();
     if (k === '/' || (e.shiftKey && ['l', 'i'].includes(k))) {
       e.preventDefault(); if (k === '/') help(); else if (k === 'l') toggle(); else $('#ta')?.focus();
-    } else if (k === 'k' && app.classList.contains('sidebar-hidden')) toggle();
+    }
   }, true);
   // 输入条变高后仍能把末条回复滚到它的上方。
   let observed = null;

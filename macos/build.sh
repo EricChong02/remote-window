@@ -36,7 +36,6 @@ swiftc \
   "$SCRIPT_DIR/Sources/HotKeyManager.swift" \
   "$SCRIPT_DIR/Sources/NotificationManager.swift" \
   "$SCRIPT_DIR/Sources/WebBridge.swift" \
-  "$SCRIPT_DIR/Sources/StatusBarController.swift" \
   "$SCRIPT_DIR/Sources/MainWindowController.swift" \
   "$SCRIPT_DIR/Sources/AppDelegate.swift" \
   "$SCRIPT_DIR/Sources/main.swift" \

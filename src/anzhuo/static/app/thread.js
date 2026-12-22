@@ -331,6 +331,10 @@ function renderThread(d) {
   renderRelay(d);
   const hint = $('#hint'), fh = d.five_hour, risky = fh && fh.pct >= 90 && d.usage && d.engine === 'claude' && !d.live && !d.limit;
   if (hint) { hint.hidden = !risky; hint.textContent = risky ? `5 小时额度已用 ${fh.pct}%${fh.reset ? ` · ${fh.reset} 重置` : ''}` : ''; }
+  if (d.name) {
+    const ht = $('#headTitle .ht-text');
+    if (ht && ht.textContent !== d.name) ht.textContent = d.name;
+  }
   if (d.usage) renderUsage({...d.usage, readonly: !!d.readonly});
   if (!mpOpen && d.usage) renderModel({model: d.usage.mkey || (d.readonly ? 'claude' : 'gpt'), label: d.usage.model === '默认模型' ? '' : d.usage.model, effort: d.usage.ekey || 'medium', engine_model: d.usage.emodel || '', readonly: !!d.readonly}, st => d.engine === 'claude' ? saveClaudeChoice(d.num, st) : api('settings/' + d.num, st), false);
   $('#headActs').innerHTML = '';

@@ -380,6 +380,37 @@ def test_codex_handoff_links(tmp_path):
     assert "交给你" not in out
 
 
+def test_handoff_paths_with_spaces_and_punctuation(tmp_path):
+    """交给你：行里的路径带空格、顿号或逗号时不能被劈碎；多个带空格路径与 .m4a 音频链接也能正常提取。"""
+    from urllib.parse import quote
+    from anzhuo.engines.base import handoff
+
+    m4a = tmp_path / "想把我唱给你听 - 老狼与王婧.m4a"; m4a.write_bytes(b"M4A")
+    dunhao = tmp_path / "想把我唱给你听 - 老狼、王婧.m4a"; dunhao.write_bytes(b"M4A")
+    pdf = tmp_path / "第 1 讲, 讲义.pdf"; pdf.write_bytes(b"%PDF")
+    img = tmp_path / "预览 图.png"; img.write_bytes(b"PNG")
+
+    # 1. 单个带空格路径
+    out, imgs, files = handoff(f"已提取完成。\n交给你：{m4a}", str(tmp_path))
+    assert out == "已提取完成。" and imgs == [] and files == [str(m4a)]
+
+    # 2. 单个同时带空格与顿号的路径
+    out, imgs, files = handoff(f"已提取完成。\n交给你：{dunhao}", str(tmp_path))
+    assert out == "已提取完成。" and imgs == [] and files == [str(dunhao)]
+
+    # 3. 多个带空格/顿号/逗号的绝对路径（顿号分隔 & 空格分隔 & 反引号包裹）
+    out, imgs, files = handoff(f"好了。\n交给你：`{dunhao}`、{pdf} {img}", str(tmp_path))
+    assert out == "好了。" and imgs == [str(img)] and files == [str(dunhao), str(pdf)]
+
+    # 4. 带空格的相对路径用顿号隔开
+    out, imgs, files = handoff(f"交给你：{m4a.name}、{img.name}", str(tmp_path))
+    assert out == "" and imgs == [str(img)] and files == [str(m4a)]
+
+    # 5. 正文里的 .m4a 链接也能识别为附件
+    out, imgs, files = handoff(f"[音频](file://{quote(str(m4a))})", str(tmp_path))
+    assert files == [str(m4a)] and imgs == []
+
+
 def test_gemini_file_uri_handoff_and_markdown(tmp_path):
     """Gemini 按 file:// 写法引用本地文件：能交的附件正常取出，网页渲染时本地路径只留加粗文字，不露原始 Markdown。"""
     import json
@@ -485,6 +516,9 @@ def test_title_valid():
     from anzhuo.naming import _clean, valid
     assert _clean("大会话名字：问候打招呼") == "问候打招呼" and valid("问候打招呼")
     assert not valid("Here's a tit") and not valid("对话名字") and not valid("好") and valid("大数据第二节磨课")
+    assert valid("查天气") and valid("AIoT备课") and valid("iPad适配")
+    assert valid("远窗移除 Claude") and valid("Claude权限切换")
+    assert not valid("机房订正判分问题排查") and not valid("这是一条明显超过八字的冗长标题")
 
 
 def test_queue_merges_and_steers_live_client():

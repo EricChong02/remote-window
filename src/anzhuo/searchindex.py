@@ -11,6 +11,13 @@ _SCHEMA = """
 CREATE TABLE IF NOT EXISTS docs (num INTEGER PRIMARY KEY, key TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS lines (num INTEGER NOT NULL, ord INTEGER NOT NULL, who TEXT NOT NULL, text TEXT NOT NULL, lt TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS lines_num ON lines (num, ord);
+CREATE VIRTUAL TABLE IF NOT EXISTS lines_fts USING fts5(lt, content='lines', content_rowid='rowid', tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS lines_ai AFTER INSERT ON lines BEGIN
+  INSERT INTO lines_fts(rowid, lt) VALUES (new.rowid, new.lt);
+END;
+CREATE TRIGGER IF NOT EXISTS lines_ad AFTER DELETE ON lines BEGIN
+  INSERT INTO lines_fts(lines_fts, rowid, lt) VALUES ('delete', old.rowid, old.lt);
+END;
 """
 
 
@@ -21,7 +28,10 @@ class SearchIndex:
         self._init()
 
     def _conn(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.path, timeout=30)
+        c = sqlite3.connect(self.path, timeout=30)
+        c.execute("PRAGMA temp_store=MEMORY")
+        c.execute("PRAGMA mmap_size=67108864")
+        return c
 
     def _init(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -31,7 +41,10 @@ class SearchIndex:
         try:
             with closing(self._conn()) as c, c:
                 c.execute("PRAGMA journal_mode=WAL")
+                had_fts = bool(c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='lines_fts'").fetchone())
                 c.executescript(_SCHEMA)
+                if not had_fts and c.execute("SELECT 1 FROM lines LIMIT 1").fetchone():
+                    c.execute("INSERT INTO lines_fts(lines_fts) VALUES('rebuild')")
         except sqlite3.DatabaseError as error:
             if getattr(error, "sqlite_errorcode", 0) & 0xff not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
                 raise
@@ -44,7 +57,7 @@ class SearchIndex:
             return dict(c.execute("SELECT num, key FROM docs"))
 
     def key(self, num: int) -> str | None:
-        with closing(self._conn()) as c:
+        with closing(self._conn()) as c, c:
             row = c.execute("SELECT key FROM docs WHERE num=?", (num,)).fetchone()
             return row[0] if row else None
 
@@ -65,12 +78,37 @@ class SearchIndex:
 
     def matches(self, q: str, keys: dict[int, str]):
         """按对话顺序、消息从新到旧返回所有命中，仅查当前账号的对话。"""
+        if not q or not keys:
+            return
+        ql = q.lower()
+        order = {num: i for i, num in enumerate(keys)}
         with closing(self._conn()) as c:
-            for num, key in keys.items():
-                for ordinal, who, text in c.execute(
-                    """SELECT ord, who, text FROM lines
-                       WHERE num=(SELECT num FROM docs WHERE num=? AND key=?)
-                       AND instr(lt, ?) > 0 ORDER BY ord DESC""",
-                    (num, key, q.lower()),
-                ):
-                    yield num, ordinal, who, text
+            raw = None
+            if len(ql) >= 3:
+                esc_q = '"' + ql.replace('"', '""') + '"'
+                try:
+                    raw = c.execute(
+                        """SELECT l.num, d.key, l.ord, l.who, l.text
+                           FROM lines_fts f
+                           JOIN lines l ON l.rowid = f.rowid
+                           JOIN docs d ON d.num = l.num
+                           WHERE lines_fts MATCH ? AND instr(l.lt, ?) > 0""",
+                        (esc_q, ql),
+                    ).fetchall()
+                except sqlite3.OperationalError:
+                    raw = None
+            if raw is None:
+                raw = c.execute(
+                    """SELECT l.num, d.key, l.ord, l.who, l.text
+                       FROM lines l
+                       JOIN docs d ON d.num = l.num
+                       WHERE instr(l.lt, ?) > 0""",
+                    (ql,),
+                ).fetchall()
+        hits = [
+            (num, ordinal, who, text)
+            for num, dkey, ordinal, who, text in raw
+            if keys.get(num) == dkey
+        ]
+        hits.sort(key=lambda r: (order[r[0]], -r[1]))
+        yield from hits

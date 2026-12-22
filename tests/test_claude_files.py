@@ -221,3 +221,22 @@ def test_filename_only_without_command_path_must_be_unambiguous(tmp_path):
     os.utime(duplicate, (t.started - 5, t.started - 5))
     collect(s, t, tmp_path / "data")
     assert [Path(p).read_text() for p in t.files] == ["fixture"]
+
+
+def test_earlier_output_named_with_folder_and_inspected_this_turn(tmp_path):
+    root, s, t = setup_turn(tmp_path)
+    for folder in ("成品", "原始材料"):
+        (root / folder).mkdir()
+    for path in ("成品/预检.wsf", "成品/旧版.wsf", "原始材料/软件.zip", "预检说明.md"):
+        (root / path).write_text(path)
+        os.utime(root / path, (t.started - 3600, t.started - 3600))
+    t.commands = ["head -60 成品/预检.wsf; cat 成品/旧版.wsf 原始材料/软件.zip 预检说明.md"]
+    t.original_text = ("다운로드: `成品/预检.wsf`\n`预检.wsf`를 더블클릭합니다. "
+                       "설치 파일은 `原始材料/软件.zip`, 설명은 `预检说明.md`, `旧版.wsf`는 쓰지 마세요.")
+    collect(s, t, tmp_path / "data")
+    assert [Path(p).read_text() for p in t.files] == ["成品/预检.wsf"]
+    # 本轮没查看过的旧成品，即使回复写了完整路径也不发。
+    t.files.clear()
+    t.commands = ["ls 成品"]
+    collect(s, t, tmp_path / "data2")
+    assert not t.files

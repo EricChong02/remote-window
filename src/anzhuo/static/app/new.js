@@ -64,14 +64,15 @@ function openNew(fromPop, preset, instant = false) {
     return {ic: WHERE_ICON[cur.ic], label: cur.v === 'auto' ? '自动' : whereName, active: false, sub: defaultSub};
   };
   const brandMark = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" aria-hidden="true"><defs><linearGradient id="hmsk" x1=".18" y1="0" x2=".92" y2="1"><stop offset="0%" stop-color="#10151c"/><stop offset="50%" stop-color="#1c2531"/><stop offset="84%" stop-color="#334254"/><stop offset="100%" stop-color="#596c82"/></linearGradient><radialGradient id="hmgl" cx="78%" cy="64%" r="58%"><stop offset="0%" stop-color="#9cb7d4" stop-opacity=".34"/><stop offset="55%" stop-color="#9cb7d4" stop-opacity=".10"/><stop offset="100%" stop-color="#9cb7d4" stop-opacity="0"/></radialGradient><linearGradient id="hmpn" x1="0" y1="0" x2="1" y2=".92"><stop offset="0%" stop-color="#ffffff"/><stop offset="58%" stop-color="#f2f4f7"/><stop offset="100%" stop-color="#dde3eb"/></linearGradient><linearGradient id="hmed" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#ffffff" stop-opacity="1"/><stop offset="100%" stop-color="#a8b5c5" stop-opacity=".9"/></linearGradient><filter id="hmsh" x="-25%" y="-25%" width="165%" height="165%"><feDropShadow dx="18" dy="16" stdDeviation="24" flood-color="#04070b" flood-opacity=".45"/></filter></defs><rect width="512" height="512" fill="url(#hmsk)"/><rect width="512" height="512" fill="url(#hmgl)"/><path d="M0 374 C155 344 335 336 512 368 L512 512 L0 512 Z" fill="#e8eef5" opacity=".14"/><g filter="url(#hmsh)"><path d="M-16 -16 L246 40 C278 46.8 300 74.8 300 107.5 L300 404.5 C300 437.2 278 465.2 246 472 L-16 528 Z" fill="url(#hmpn)" stroke="url(#hmed)" stroke-width="4"/></g><rect x="2" y="2" width="508" height="508" fill="none" stroke="#ffffff" stroke-opacity=".24" stroke-width="3"/></svg>';
-  $('#main').innerHTML = `<div class="head"><button class="icon-btn back" id="back" aria-label="打开侧栏">${ICON.drawer}</button><div class="head-mid"><span class="mpw" id="mpw"></span><b id="newTitle" hidden>${project ? esc(project) + ' · ' : ''}新对话</b></div></div>
+  $('#main').innerHTML = `<div class="head"><button class="icon-btn back" id="back" aria-label="打开侧栏">${ICON.drawer}</button><div class="head-mid"><span class="head-title is-static" id="newTitle"><span class="ht-text">${project ? esc(project) + ' · ' : ''}新对话</span></span></div></div>
     <div class="newv"><div class="new-stage"><div class="new-hero">${brandMark ? `<span class="new-mark mk" aria-hidden="true">${brandMark}</span>` : ''}<h1>${esc(greetTitle)}</h1><p class="new-sub" id="newSub">${esc(ctxInfo().sub)}</p></div>${composerHTML('有问题，随时说', {home: true})}</div><div id="wmenuHost"></div></div>`;
   $('#back').onclick = () => openDrawer();
   updateDrawerBadge();
   const checkSvg = '<svg class="wck" viewBox="0 0 24 24" aria-hidden="true"><path d="m5 12.5 4.5 4.5L19 7.5"/></svg>';
   const syncTitle = () => {
     const info = ctxInfo();
-    $('#newTitle').textContent = (project ? project + ' · ' : '') + '新对话';
+    const nt = $('#newTitle .ht-text') || $('#newTitle');
+    if (nt) nt.textContent = (project ? project + ' · ' : '') + '新对话';
     const sub = $('#newSub'); if (sub) sub.textContent = info.sub;
   };
   const focusDesktopInput = () => {

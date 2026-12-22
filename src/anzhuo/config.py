@@ -68,6 +68,7 @@ class Config:
     split: dict[str, dict] = field(default_factory=lambda: _split_table(None))
     subagent_model: str = "sonnet"  # Claude 对话里派出的子代理默认用的模型；空 = 跟 Claude Code 默认（和主对话一样）
     reply_language: str = "简体中文"  # 让每个对话用什么语言回复；写成空字符串 = 不指定
+    typography_file: str = ""  # 主账号可选的中文排版规范文件
     extra_instructions: str = ""  # 你自己追加给每个对话的固定要求（比如“做完小任务直接提交，不要问”）
     translate_english: bool = False  # 默认关闭。打开后，将回复及进度中的英文正文译成中文：只用 GPT-6 Luna，失败保留原文
     claude_enabled: bool = True  # 是否启用 Claude 入口与调度；false = 界面和调度彻底屏蔽，历史 Claude 对话只读
@@ -78,7 +79,7 @@ class Config:
     turbo_mode: bool = False  # 无限制自动执行（Turbo）：Antigravity 加 --dangerously-skip-permissions，Codex 用 danger-full-access + never，不再经审核员或手动弹窗确认
     review_policy: str = ""  # 你额外授权审核员放行的事（比如“推送到我自己仓库的 dev 分支可以放行”）
     auto_cleanup: bool = False  # 每天自动归档旧对话记录、清空旧临时文件夹，每月派一次 AI 体检
-    gemini_auto_compact_tokens: int = 300_000  # Gemini 对话达到该 token 数时在一轮结束后自动压缩；0 = 不按 token 触发
+    gemini_auto_compact_tokens: int = 500_000  # Gemini 对话达到该 token 数时在一轮结束后自动压缩；0 = 不按 token 触发
     gemini_auto_compact_pct: int = 65  # Gemini 上下文占比达到该百分比时兜底自动压缩（与 token 上限先到为准）；0 = 不按比例触发
     task_grouping: bool = False  # 自动给对话分任务组（会把标题、文件夹名、上一轮摘要发给模型），默认关
     task_projects: dict[str, str] = field(default_factory=dict)  # 固定项目名 → 可选默认文件夹短名

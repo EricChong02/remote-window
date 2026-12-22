@@ -159,7 +159,7 @@ class Api:
                         local_images=list(images), via=via or self.name)
 
     async def send(self, num: int, text: str, images: list[str] = (), via: str = "", model: str = "") -> None:
-        """替你在 #num 里说一句；model 指定本轮型号时排队，其余照常插话。"""
+        """替你在 #num 里说一句；指定型号通常排队，匹配当前 Claude 型号和深度的试课反馈可插话。"""
         from .commands import Cmd
         inc = self._incoming(text, images, via)
         inc.model_override = model

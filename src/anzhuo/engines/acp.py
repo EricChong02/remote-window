@@ -16,7 +16,7 @@ from .. import memory_tool
 from ..checkpoints import Checkpoints
 from ..report import brief
 from . import policy
-from .base import COMPACT, Engine, GEMINI_READABLE_RULES, check_folders, codex_instructions, handoff, role, sync_timeline_handoff
+from .base import typography_rules, COMPACT, Engine, GEMINI_READABLE_RULES, check_folders, codex_instructions, handoff, role, sync_timeline_handoff
 
 log = logging.getLogger(__name__)
 
@@ -192,10 +192,12 @@ class AcpEngine(Engine):
             elif k == "plan":
                 turn.plan = _normalize_plan(u.get("entries") or [])
             elif k == "usage_update":
-                used, size = u.get("used"), u.get("size")
-                if used and size:
-                    turn.context_pct = s.context_pct = min(100.0, 100.0 * used / size)
-                    s.context_tokens = int(used)
+                # /compact 期间底层回报的是“写摘要”那次调用（吃掉压缩前整段上下文），不能记成压缩后的新用量
+                if job.text != COMPACT:
+                    used, size = u.get("used"), u.get("size")
+                    if used and size:
+                        turn.context_pct = s.context_pct = min(100.0, 100.0 * used / size)
+                        s.context_tokens = int(used)
 
         denied_in_prompt: list[str] = []
         denied_said_len = -1
@@ -242,7 +244,7 @@ class AcpEngine(Engine):
                 tools_list.append(recall)
             rl["append"] = rl.get("append", "") + collaboration_rules
         effort = s.effort or self.default_effort or runner.default_effort or ""
-        extra = runner.extra_instructions
+        extra = runner.extra_instructions + typography_rules(runner, s)
         rules = codex_instructions(runner.language, extra) + rl.get("append", "")
         mcp_server: acp_conn.LocalMcpServer | None = None
         try:
@@ -423,6 +425,9 @@ class AcpEngine(Engine):
         turn.images += imgs
         turn.files += files
         turn.effort = effort
+        if job.text == COMPACT and not turn.is_error and not turn.interrupted:
+            # 压缩已完成，旧上下文计数已过时；清空等待下一轮实际请求回报压缩后的真实用量
+            s.context_pct = turn.context_pct = s.context_tokens = None
 
 
 def permission_target(kind: str, known: dict, merged: dict, cwd: str) -> str | list[str]:

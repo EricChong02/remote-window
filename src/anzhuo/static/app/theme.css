@@ -3363,3 +3363,1263 @@ body{
 .side .quota-summary:has(.quota-row:nth-child(3)) [data-eng="codex"] .qn{color:var(--ink)}
 .side .quota-summary:has(.quota-row:nth-child(3)) [data-eng="gemini"] .qn{color:light-dark(#4067ab,#a7c6ff)}
 .app .side .quota-summary{color-scheme:light dark}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   第十一版：ChatGPT 桌面端极简布局精修（2026-12-18）
+   1. 顶栏轻量化：去掉悬浮玻璃泡泡，左上角直接呈现当前会话名与操作菜单，右上角为平铺轻量图标与上下文百分比。
+   2. 侧栏折叠按钮融入侧栏右上角（收起时退至主区左上角），主区顶栏左侧直接起标题，视野完全打开。
+   3. 模型与思考深度选择器移回输入框右侧（贴近发送键），单行与新对话页一致，浮层智能向上展开。
+   4. 侧栏与输入胶囊收敛到 ChatGPT 式的克制中性灰与细发丝边界。
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* ── 顶栏：通透安静的单层扁平条 ── */
+.head{
+  pointer-events:auto!important;
+  background:transparent!important;
+  border-bottom:0!important;
+  min-height:54px;
+  padding:calc(8px + env(safe-area-inset-top)) 14px 8px 12px!important;
+  gap:8px;
+}
+.head::before{
+  display:block!important;
+  content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;
+  background:rgba(255,255,255,.88);
+  -webkit-backdrop-filter:saturate(180%) blur(14px);
+  backdrop-filter:saturate(180%) blur(14px);
+  -webkit-mask-image:none;mask-image:none;
+}
+.head:has(.adm-tabs)::before{display:none!important}
+.main:has(> .feed) > .feed{padding-top:calc(62px + env(safe-area-inset-top))}
+.main:has(> .feed) > .work-status:not([hidden]),
+.main:has(> .feed) > .speech-player:not([hidden]){margin-top:calc(54px + env(safe-area-inset-top))}
+
+/* 顶栏左侧：会话名按钮（点开对话操作菜单） */
+.head-mid{flex:1;min-width:0;display:flex;align-items:center}
+.head-title{
+  display:inline-flex;align-items:center;gap:5px;
+  height:36px;min-height:36px;max-width:min(460px,100%);min-width:0;
+  padding:0 10px 0 8px;margin-left:-8px;
+  border:0;border-radius:10px;background:transparent;box-shadow:none;
+  color:var(--ink);font-family:var(--fd);font-size:15.5px;font-weight:560;letter-spacing:-.012em;
+  cursor:pointer;pointer-events:auto;
+  transition:background .16s ease,color .16s ease,transform .14s var(--ease-out);
+}
+.head-title .ht-text{
+  min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+}
+.head-title svg{
+  width:14px;height:14px;color:var(--mute);opacity:.68;flex:none;
+  transform:rotate(90deg);transition:opacity .16s ease,color .16s ease;
+}
+.head-title:active{transform:scale(.98)}
+.head-title.is-static{cursor:default;pointer-events:none;color:var(--mute);font-weight:500}
+.head-title.is-static:active{transform:none}
+
+/* 顶栏按钮：去掉玻璃泡泡，改为 ChatGPT 风格扁平幽灵图标 */
+.head-right{gap:4px;pointer-events:auto}
+.head .back,.head .head-new,.desktop-tools button,.side .brand .icon-btn{
+  width:36px!important;height:36px!important;min-width:36px!important;min-height:36px!important;
+  padding:0!important;border-radius:10px!important;border:0!important;
+  background:transparent!important;box-shadow:none!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  color:var(--mute)!important;
+  transition:background .16s ease,color .16s ease,transform .14s var(--ease-out)!important;
+}
+.head .back::before,.head .back::after,.head .head-new::before,.head .head-new::after,
+.desktop-tools button::before,.desktop-tools button::after,
+.side .brand .icon-btn::before,.side .brand .icon-btn::after{display:none!important}
+.head .back svg,.head .head-new svg,.desktop-tools button svg,.side .brand .icon-btn svg{
+  width:19px;height:19px;stroke-width:1.8;
+}
+.head .back .drawer-dot,.desktop-tools button .drawer-dot{top:6px;right:6px}
+.head .usage-num{
+  height:34px!important;min-height:34px!important;min-width:0!important;
+  padding:0 10px!important;border-radius:10px!important;border:0!important;
+  background:transparent!important;box-shadow:none!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  font-size:13px!important;font-weight:500!important;color:var(--mute)!important;
+  transition:background .16s ease,color .16s ease,transform .14s var(--ease-out)!important;
+}
+.head .usage-num.warn{color:var(--amber)!important;background:rgba(217,119,6,.08)!important}
+.head #headActs .pill{
+  height:34px!important;min-height:34px!important;padding:0 12px!important;border-radius:10px!important;
+  background:rgba(15,23,42,.05)!important;box-shadow:none!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  color:var(--ink)!important;font-size:13px!important;font-weight:500!important;
+}
+@media (hover:hover) and (pointer:fine){
+  .head-title:not(.is-static):hover{background:rgba(15,23,42,.048)!important}
+  .head-title:not(.is-static):hover svg{opacity:1;color:var(--ink)}
+  .head .back:hover,.head .head-new:hover,.head .usage-num:hover,
+  .desktop-tools button:hover,.side .brand .icon-btn:hover{
+    background:rgba(15,23,42,.055)!important;color:var(--ink)!important;transform:none!important;
+  }
+  .head #headActs .pill:hover{background:rgba(15,23,42,.09)!important;transform:none!important}
+}
+
+/* 桌面端：折叠按钮归位到侧栏右上角，主区顶栏左侧直接起会话名 */
+@media (min-width:821px){
+  html:not(.ipad) .side{background:#f9f9f9!important}
+  html:not(.ipad) .side .brand{padding-right:50px;gap:2px}
+  html:not(.ipad) .desktop-tools{
+    top:14px!important;left:calc(var(--sidebar-width,320px) - 48px)!important;
+  }
+  html.macos-app:not(.macos-fullscreen):not(.ipad) .app:not(.sidebar-hidden) .desktop-tools{
+    top:38px!important;
+  }
+  html:not(.ipad) .sidebar-hidden .desktop-tools{
+    top:9px!important;left:14px!important;
+  }
+  html:not(.ipad) .head{
+    padding:9px 18px 9px 22px!important;min-height:54px;
+  }
+  html:not(.ipad) .sidebar-hidden .head{
+    padding-left:58px!important;
+  }
+}
+@media (min-width:1000px){
+  html.ipad .side{background:#f9f9f9!important}
+  html.ipad .side .brand{padding-right:50px;gap:2px}
+  html.ipad .desktop-tools{
+    top:calc(14px + env(safe-area-inset-top))!important;
+    left:calc(var(--sidebar-width,280px) - 48px)!important;
+  }
+  html.ipad .sidebar-hidden .desktop-tools{
+    top:calc(10px + env(safe-area-inset-top))!important;left:14px!important;
+  }
+  html.ipad .head{
+    padding:calc(10px + env(safe-area-inset-top)) 18px 10px 22px!important;min-height:58px;
+  }
+  html.ipad .sidebar-hidden .head{
+    padding-left:58px!important;
+  }
+}
+/* 手机 / 窄屏：保证触控点击区舒适且标题不挤掉右侧按钮 */
+@media (max-width:820px), (pointer:coarse) and (max-height:500px){
+  .head{padding:calc(6px + env(safe-area-inset-top)) 10px 6px 8px!important;min-height:52px;gap:4px}
+  .head .back,.head .head-new{width:40px!important;height:40px!important;min-width:40px!important;min-height:40px!important}
+  .head-title{margin-left:-2px;padding:0 8px;font-size:15.5px;height:38px}
+  .head .usage-num{padding:0 8px!important;font-size:12.5px!important}
+}
+
+/* ── 输入框与内嵌模型选择器（对齐 ChatGPT 底部胶囊） ── */
+.composer{
+  overflow:visible!important;
+  background:#ffffff!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  border:0!important;
+  box-shadow:0 0 0 1px rgba(15,23,42,.10),0 4px 18px -6px rgba(15,23,42,.08)!important;
+  padding:7px 8px 7px 10px;border-radius:26px;
+  transition:box-shadow .18s ease,background .18s ease;
+}
+.composer::before,.composer::after{display:none!important}
+.composer:focus-within{
+  background:#ffffff!important;
+  box-shadow:0 0 0 1px rgba(15,23,42,.18),0 6px 24px -8px rgba(15,23,42,.12)!important;
+}
+.composer:has(.mmenu){
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+}
+.composer.composer-home{
+  padding:14px 12px 10px 16px;border-radius:26px;
+}
+.composer-bar{display:flex;align-items:flex-end;gap:4px;overflow:visible}
+.composer-foot,.composer-acts{overflow:visible}
+.composer .attach-btn{
+  width:36px;height:36px;min-width:36px;min-height:36px;border-radius:50%;
+  color:var(--mute);background:transparent;box-shadow:none;
+}
+.composer .attach-btn svg{width:20px;height:20px;stroke-width:1.85}
+.composer .send{
+  width:36px;height:36px;min-width:36px;min-height:36px;border-radius:50%;
+  background:#0d0f12;color:#ffffff;box-shadow:none;
+}
+.composer .send:disabled{background:rgba(15,23,42,.07);color:var(--faint)}
+@media (hover:hover) and (pointer:fine){
+  .composer .attach-btn:hover{background:rgba(15,23,42,.055);color:var(--ink)}
+  .composer .send:hover:not(:disabled){background:#272b33}
+}
+
+/* 输入框内模型与思考深度触发器（如 "Astra 中 ⌄"） */
+.composer .mpw{
+  position:relative;display:inline-flex;align-items:center;flex:none;
+  align-self:flex-end;margin-bottom:1px;
+}
+.composer.composer-home .composer-acts .mpw{align-self:center;margin-bottom:0}
+.composer .mp{
+  display:inline-flex!important;align-items:center;gap:4px;
+  height:34px!important;min-height:34px!important;max-width:176px;
+  padding:0 10px!important;border-radius:999px!important;border:0!important;
+  background:transparent!important;box-shadow:none!important;
+  color:var(--ink)!important;white-space:nowrap;cursor:pointer;
+  transition:background .16s ease,color .16s ease,transform .14s var(--ease-out)!important;
+}
+.composer .mp::before,.composer .mp::after{display:none!important}
+.composer .mp .mp-main{
+  font-family:var(--fd);font-size:13.5px;font-weight:560;letter-spacing:-.01em;
+  color:var(--ink);overflow:hidden;text-overflow:ellipsis;
+}
+.composer .mp .mp-sub{
+  font-family:var(--fd);font-size:13px;font-weight:430;color:var(--mute);flex:none;
+}
+.composer .mp svg{
+  width:12px;height:12px;color:var(--mute);opacity:.68;flex:none;
+  transform:rotate(90deg);transition:transform .2s var(--ease-out),opacity .16s ease;
+}
+.composer .mp.open{background:rgba(15,23,42,.08)!important}
+.composer .mp.open svg{transform:rotate(-90deg);color:var(--ink);opacity:1}
+.composer .mp:active{transform:scale(.96)}
+@media (hover:hover) and (pointer:fine){
+  .composer .mp:hover{background:rgba(15,23,42,.055)!important;color:var(--ink)!important}
+  .composer .mp:hover svg{opacity:1;color:var(--ink)}
+}
+
+/* 浮层方向动画：输入框内向上弹出贴右对齐 */
+.composer .mmenu{z-index:30}
+@media (min-width:601px){
+  html.ipad .composer .mmenu{position:absolute;right:auto;width:336px}
+}
+.composer .mmenu[data-dir="up"].just-opened{
+  transform-origin:bottom right;animation:lgPopUp .16s var(--ease-out);
+}
+.composer .mmenu[data-dir="down"].just-opened{
+  transform-origin:top right;animation:lgPopDown .16s var(--ease-out);
+}
+@media (max-width:600px){
+  .composer .mp{padding:0 7px!important;gap:3px;max-width:126px;height:36px!important;min-height:36px!important}
+  .composer .mp .mp-main{font-size:13px}
+  .composer .mp .mp-sub{font-size:12.5px}
+  .composer .mmenu{position:fixed;left:12px!important;right:12px!important;width:auto!important}
+  .composer .mmenu[data-dir="up"].just-opened{transform-origin:bottom center}
+  .composer .mmenu[data-dir="down"].just-opened{transform-origin:top center}
+}
+
+/* ── 侧栏向 ChatGPT 靠拢：顶栏放大镜打开独立搜索层 + 侧栏列表隐藏时间戳 ── */
+.side .brand{gap:2px}
+.side .brand .icon-btn{margin:0!important}
+.side .brand #findBtn svg{width:17.5px;height:17.5px;stroke-width:1.9}
+.side .brand #findBtn.on{
+  background:rgba(15,23,42,.08)!important;color:var(--ink)!important;
+}
+.side #list .item .tm{display:none!important}
+@media (max-width:820px){
+  .side .brand{padding-right:10px}
+}
+
+/* ── 独立搜索层（对标 ChatGPT：电脑端居中 Spotlight 浮层 / 手机端全屏展开） ── */
+@keyframes rwSearchFade{from{opacity:0}to{opacity:1}}
+@keyframes rwSearchPop{from{opacity:0;transform:translateY(-8px) scale(.985)}to{opacity:1;transform:none}}
+@keyframes rwSearchSlide{from{opacity:0;transform:translateY(10px)}to{opacity:1;transform:none}}
+.search-overlay[hidden]{display:none!important}
+.search-overlay{
+  position:fixed;inset:0;z-index:120;
+  display:flex;align-items:flex-start;justify-content:center;
+  padding:min(11vh,92px) 16px 24px;
+  background:rgba(15,23,42,.24);
+  -webkit-backdrop-filter:blur(4px);backdrop-filter:blur(4px);
+  animation:rwSearchFade .14s ease-out;
+}
+.search-panel{
+  width:min(640px,100%);max-height:min(72vh,620px);
+  display:flex;flex-direction:column;overflow:hidden;
+  border-radius:20px;background:#ffffff;color:var(--ink);
+  box-shadow:0 0 0 1px rgba(15,23,42,.08),0 24px 64px -16px rgba(15,23,42,.22),0 8px 20px -8px rgba(15,23,42,.10);
+  animation:rwSearchPop .16s cubic-bezier(.22,1,.36,1);
+}
+.search-head{
+  display:flex;align-items:center;gap:8px;flex:none;
+  padding:10px 14px 10px 18px;
+  border-bottom:1px solid rgba(15,23,42,.07);
+}
+.search-box{
+  flex:1;min-width:0;display:flex;align-items:center;gap:10px;
+  height:38px;margin:0;padding:0;background:transparent;border:0;box-shadow:none;
+}
+.search-box svg{width:17.5px;height:17.5px;flex:none;color:var(--mute);opacity:.78;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+.search-box input{
+  flex:1;min-width:0;border:0;background:transparent;outline:none;
+  font:inherit;font-size:15.5px;line-height:1.4;color:var(--ink);
+}
+.search-box input::placeholder{color:var(--faint)}
+.search-box .clr{
+  display:none;flex:none;width:24px;height:24px;padding:0;border:0;border-radius:50%;
+  align-items:center;justify-content:center;cursor:pointer;
+  background:rgba(15,23,42,.07);color:var(--mute);font-size:15px;line-height:1;
+}
+.search-box.has .clr{display:inline-flex}
+.search-cancel{
+  flex:none;height:32px;padding:0 11px;border:0;border-radius:9px;
+  background:transparent;color:var(--mute);font:inherit;font-size:13.5px;font-weight:450;
+  cursor:pointer;transition:background .14s ease,color .14s ease;
+}
+.search-recent[hidden]{display:none!important}
+.search-recent{
+  display:flex;align-items:center;gap:8px;flex:none;
+  padding:9px 18px 8px;
+  border-bottom:1px solid rgba(15,23,42,.05);
+}
+.search-recent .sr-title{flex:none;font-size:12px;color:var(--faint);white-space:nowrap}
+.search-recent .sr-chips{
+  flex:1;min-width:0;display:flex;align-items:center;gap:6px;
+  overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;
+}
+.search-recent .sr-chips::-webkit-scrollbar{display:none}
+.search-recent .sr-chip{
+  flex:none;height:26px;padding:0 10px;border:0;border-radius:999px;
+  background:rgba(15,23,42,.048);color:var(--ink);font:inherit;font-size:12.5px;
+  cursor:pointer;white-space:nowrap;transition:background .14s ease;
+}
+.search-recent .sr-clear{
+  flex:none;padding:4px 6px;border:0;border-radius:6px;background:transparent;
+  color:var(--faint);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap;
+  transition:color .14s ease,background .14s ease;
+}
+.search-body{
+  flex:1;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;
+  padding:6px 10px 14px;
+}
+.search-body .slabel,.search-body .label{
+  padding:10px 10px 4px;font-size:11.5px;font-weight:500;letter-spacing:.01em;color:var(--faint);
+}
+.search-body .slabel:first-child,.search-body .label:first-child{padding-top:6px}
+.search-body .srow{display:flex;flex-direction:column}
+.search-body .sitem{
+  width:100%;box-sizing:border-box;text-align:left;cursor:pointer;
+  padding:10px 12px;border-radius:12px;transition:background .12s ease;
+  user-select:none;-webkit-user-select:none;
+}
+.search-body .sitem.sel{background:rgba(15,23,42,.038)}
+.search-body .sitem.active{background:#f0f0f0}
+.search-body .snl{display:flex;align-items:center;gap:8px;min-width:0}
+.search-body .snm{
+  flex:1;min-width:0;font-size:14px;font-weight:500;line-height:1.42;color:var(--ink);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.search-body .smeta{flex:none;display:inline-flex;align-items:center;gap:7px}
+.search-body .stm{
+  font-size:12px;color:var(--faint);white-space:nowrap;
+  font-variant-numeric:tabular-nums;
+}
+.search-body .shit-badge{
+  height:20px;padding:0 7px;border:0;border-radius:999px;
+  background:rgba(15,23,42,.06);color:var(--mute);
+  font:inherit;font-size:11.5px;font-weight:500;line-height:20px;
+  font-variant-numeric:tabular-nums;cursor:pointer;white-space:nowrap;
+  transition:background .14s ease,color .14s ease;
+}
+.search-body .shit-badge.on{background:rgba(15,23,42,.12);color:var(--ink)}
+.search-body .sst{margin-top:2px;font-size:12px;color:var(--faint)}
+.search-body .shit{
+  margin-top:3px;font-size:12.8px;line-height:1.5;color:var(--mute);
+  display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;
+  overflow:hidden;overflow-wrap:anywhere;
+}
+.search-body mark{
+  background:rgba(234,179,8,.24);color:inherit;border-radius:3px;padding:1px 0;
+}
+.search-body .shit-more[hidden]{display:none!important}
+.search-body .shit-more{
+  margin:2px 10px 6px 14px;padding:2px 0 2px 10px;
+  border-left:1.5px solid rgba(15,23,42,.10);
+  display:flex;flex-direction:column;gap:2px;
+}
+.search-body .shit-sub{
+  width:100%;text-align:left;border:0;background:transparent;cursor:pointer;
+  padding:6px 8px;border-radius:8px;font:inherit;transition:background .12s ease;
+}
+.search-body .shit-sub .shit{margin-top:0;font-size:12.5px;-webkit-line-clamp:2}
+.search-body .shit-cap{padding:4px 8px 2px;font-size:11.5px;color:var(--faint)}
+.search-body .search-empty,.search-body .search-hint{
+  padding:28px 12px;text-align:center;font-size:13.5px;color:var(--faint);
+}
+.search-body .search-hint{padding:12px;text-align:left;font-size:12.5px}
+.search-body .search-pages{display:flex;align-items:center;justify-content:center;gap:10px;padding:12px 10px 4px;font-size:12.5px;color:var(--mute)}
+.search-body .ccard{display:flex;align-items:center;gap:4px;border-radius:12px;transition:background .12s ease}
+.search-body .ccard .cgo{flex:1;min-width:0;text-align:left;padding:10px 8px 10px 12px;border:0;background:transparent;border-radius:12px;cursor:pointer;font:inherit}
+.search-body .ccard .nm{font-size:14px;font-weight:500;color:var(--ink);line-height:1.42}
+.search-body .ccard .st{font-size:12px;color:var(--mute);margin-top:2px}
+.search-body .ccard .cplay{flex:none;width:30px;height:30px;margin-right:6px;border-radius:8px;display:inline-flex;align-items:center;justify-content:center;color:var(--mute)}
+.search-body .ccard .cplay svg{width:15px;height:15px}
+@media (hover:hover) and (pointer:fine){
+  .search-box .clr:hover{background:rgba(15,23,42,.12);color:var(--ink)}
+  .search-cancel:hover{background:rgba(15,23,42,.06);color:var(--ink)}
+  .search-recent .sr-chip:hover{background:rgba(15,23,42,.09)}
+  .search-recent .sr-clear:hover{color:var(--ink);background:rgba(15,23,42,.05)}
+  .search-body .sitem:hover,.search-body .ccard:hover,.search-body .shit-sub:hover{background:#f2f2f2}
+  .search-body .shit-badge:hover{background:rgba(15,23,42,.11);color:var(--ink)}
+  .search-body .ccard .cplay:hover{background:rgba(15,23,42,.08);color:var(--ink)}
+}
+@media (max-width:820px){
+  .search-overlay{
+    padding:0;background:var(--bg,#ffffff);
+    -webkit-backdrop-filter:none;backdrop-filter:none;
+    animation:rwSearchFade .12s ease-out;
+  }
+  .search-panel{
+    width:100%;height:100%;max-height:none;border-radius:0;
+    background:transparent;box-shadow:none;
+    animation:rwSearchSlide .16s cubic-bezier(.22,1,.36,1);
+  }
+  .search-head{
+    padding:calc(10px + env(safe-area-inset-top)) 14px 10px;
+    gap:10px;border-bottom-color:rgba(15,23,42,.06);
+  }
+  .search-box{
+    height:40px;padding:0 10px 0 12px;border-radius:12px;
+    background:rgba(15,23,42,.055);gap:8px;
+  }
+  .search-box input{font-size:16px}
+  .search-cancel{height:40px;padding:0 4px;font-size:15.5px;color:var(--ink)}
+  .search-recent{padding:8px 14px}
+  .search-body{padding:4px 10px calc(24px + env(safe-area-inset-bottom))}
+  .search-body .sitem{padding:11px 12px}
+  .search-body .snm,.search-body .ccard .nm{font-size:15px}
+  .search-body .shit{font-size:13.5px}
+}
+@media (prefers-reduced-motion:reduce){
+  .search-overlay,.search-panel{animation:none!important}
+}
+
+/* 侧栏整体节奏：更贴近 ChatGPT 桌面端的安静呼吸感，选中项改为无边框中性灰，课程行与对话行等高 */
+.side .projbar{padding:2px 0 6px!important}
+.side .scroll{padding:0 8px 20px}
+.side .item.sel{
+  background:#ebebeb!important;
+  box-shadow:none!important;
+}
+.side .item.sel .nm{color:var(--ink)!important;font-weight:500!important}
+.side .item.sel:not(.running):not(.awaiting):not(.error) .st{color:var(--mute)!important}
+@media (hover:hover) and (pointer:fine){
+  .side .item:hover,.side .ccard:hover,.side .call:hover{background:rgba(15,23,42,.045)!important}
+  .side .item.sel:hover{background:#e4e4e4!important}
+  .side .ccard .cgo:hover{background:transparent!important}
+  .side .ccard .cplay:hover{background:rgba(15,23,42,.08)!important}
+}
+
+/* 侧栏“课”条目：去掉双层内边距，高度、字号与对话行完全对齐 */
+.side .ccard{
+  padding:0!important;margin:0!important;gap:2px!important;
+  border-radius:10px!important;min-height:0!important;
+  transition:background .15s ease;
+}
+.side .ccard .cgo{
+  padding:10px 6px 10px 10px!important;border-radius:10px!important;min-height:0!important;
+}
+.side .ccard .nm{font-size:15.5px;font-weight:450;line-height:1.42;color:var(--ink);letter-spacing:-.005em}
+.side .ccard .cplay{
+  width:30px!important;height:30px!important;min-width:30px!important;min-height:30px!important;
+  margin-right:4px!important;border-radius:8px!important;
+}
+.side .ccard .cplay svg{width:15px;height:15px}
+.side .call{
+  padding:8px 10px!important;border-radius:10px!important;min-height:0!important;
+  font-size:13px!important;color:var(--mute);
+}
+@media (min-width:821px) and (pointer:fine){
+  html:not(.ipad) .side .scroll{padding:0 8px 82px}
+  html:not(.ipad) .side .item{border-radius:10px;padding:7.5px 10px;gap:6px;min-height:36px}
+  html:not(.ipad) .side .item .nm{font-size:13.8px;line-height:1.42;letter-spacing:-.006em}
+  html:not(.ipad) .side .item .st{font-size:12px;margin-top:1.5px}
+  html:not(.ipad) .side .ccard{min-height:36px!important}
+  html:not(.ipad) .side .ccard .cgo{padding:7.5px 6px 7.5px 10px!important}
+  html:not(.ipad) .side .ccard .nm{font-size:13.8px;font-weight:450;line-height:1.42;letter-spacing:-.006em}
+  html:not(.ipad) .side .ccard .cplay{width:28px!important;height:28px!important;min-width:28px!important;min-height:28px!important}
+  html:not(.ipad) .side .call{padding:7.5px 10px!important;font-size:13px!important}
+  html:not(.ipad) #list .label,html:not(.ipad) .course-toggle{
+    padding:12px 10px 4px;font-size:11.5px;font-weight:500;letter-spacing:.01em;color:var(--faint);
+  }
+  html:not(.ipad) #list .label:first-child,html:not(.ipad) #courses .course-toggle{padding-top:6px}
+}
+@media (min-width:1000px){
+  html.ipad .side .scroll{padding:0 8px calc(82px + env(safe-area-inset-bottom))}
+  html.ipad .side .item{border-radius:10px;padding:8px 10px}
+  html.ipad .side .ccard .cgo{padding:8px 6px 8px 10px!important}
+  html.ipad .side .ccard .cplay{width:30px!important;height:30px!important;min-width:30px!important;min-height:30px!important}
+  html.ipad #list .label,html.ipad .course-toggle{padding:12px 10px 4px;font-size:11.5px;color:var(--faint)}
+}
+
+/* ── 深色模式完整同步 ── */
+@media (prefers-color-scheme:dark){
+  .head::before{background:rgba(11,13,16,.88)}
+  .head-title{color:var(--ink)}
+  .head .usage-num.warn{background:rgba(245,158,11,.14)!important}
+  .head #headActs .pill{background:rgba(255,255,255,.08)!important;color:var(--ink)!important}
+  @media (min-width:821px){html:not(.ipad) .side{background:#111318!important}}
+  @media (min-width:1000px){html.ipad .side{background:#111318!important}}
+  .side .item.sel{background:rgba(255,255,255,.11)!important;box-shadow:none!important}
+  .side .item.sel .nm{color:var(--ink)!important;font-weight:500!important}
+  .side .item.sel:not(.running):not(.awaiting):not(.error) .st{color:var(--mute)!important}
+  .side .brand #findBtn.on{background:rgba(255,255,255,.12)!important;color:var(--ink)!important}
+  .search-overlay{background:rgba(0,0,0,.52)}
+  .search-panel{
+    background:#191d24;
+    box-shadow:0 0 0 1px rgba(255,255,255,.10),0 24px 64px -12px rgba(0,0,0,.64);
+  }
+  .search-head{border-bottom-color:rgba(255,255,255,.08)}
+  .search-box .clr{background:rgba(255,255,255,.10);color:var(--mute)}
+  .search-recent{border-bottom-color:rgba(255,255,255,.06)}
+  .search-recent .sr-chip{background:rgba(255,255,255,.08);color:var(--ink)}
+  .search-body .sitem.sel{background:rgba(255,255,255,.05)}
+  .search-body .sitem.active{background:rgba(255,255,255,.09)}
+  .search-body .shit-badge{background:rgba(255,255,255,.09);color:var(--mute)}
+  .search-body .shit-badge.on{background:rgba(255,255,255,.16);color:var(--ink)}
+  .search-body .shit-more{border-left-color:rgba(255,255,255,.12)}
+  .search-body mark{background:rgba(250,204,21,.20)}
+  @media (max-width:820px){
+    .search-overlay{background:var(--bg,#0b0d10)}
+    .search-box{background:rgba(255,255,255,.08)}
+  }
+  @media (hover:hover) and (pointer:fine){
+    .search-box .clr:hover{background:rgba(255,255,255,.18);color:var(--ink)}
+    .search-cancel:hover{background:rgba(255,255,255,.08);color:var(--ink)}
+    .search-recent .sr-chip:hover{background:rgba(255,255,255,.14)}
+    .search-recent .sr-clear:hover{color:var(--ink);background:rgba(255,255,255,.07)}
+    .search-body .sitem:hover,.search-body .ccard:hover,.search-body .shit-sub:hover{background:rgba(255,255,255,.075)}
+    .search-body .shit-badge:hover{background:rgba(255,255,255,.15);color:var(--ink)}
+    .search-body .ccard .cplay:hover{background:rgba(255,255,255,.10);color:var(--ink)}
+  }
+  .composer{
+    background:#191d24!important;
+    box-shadow:0 0 0 1px rgba(255,255,255,.11),0 8px 24px -6px rgba(0,0,0,.48)!important;
+  }
+  .composer:focus-within{
+    background:#1d222a!important;
+    box-shadow:0 0 0 1px rgba(255,255,255,.19),0 10px 28px -6px rgba(0,0,0,.58)!important;
+  }
+  .composer .send{background:#f3f4f6;color:#0b0d10}
+  .composer .send:disabled{background:rgba(255,255,255,.08);color:var(--faint)}
+  .composer .mp.open{background:rgba(255,255,255,.12)!important}
+  @media (hover:hover) and (pointer:fine){
+    .head-title:not(.is-static):hover{background:rgba(255,255,255,.07)!important}
+    .side .item:hover,.side .ccard:hover,.side .call:hover{background:rgba(255,255,255,.06)!important}
+    .side .item.sel:hover{background:rgba(255,255,255,.14)!important}
+    .side .ccard .cplay:hover{background:rgba(255,255,255,.10)!important}
+    .head .back:hover,.head .head-new:hover,.head .usage-num:hover,
+    .desktop-tools button:hover,.side .brand .icon-btn:hover{
+      background:rgba(255,255,255,.08)!important;color:var(--ink)!important;
+    }
+    .head #headActs .pill:hover{background:rgba(255,255,255,.13)!important}
+    .composer .attach-btn:hover{background:rgba(255,255,255,.08);color:var(--ink)}
+    .composer .send:hover:not(:disabled){background:#ffffff}
+    .composer .mp:hover{background:rgba(255,255,255,.08)!important}
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   第十二版：对标 ChatGPT iOS 2026 侧栏视觉与人体工学精修（全端同步）
+   1. 手机端全宽纯净画布（100vw），消除右侧截断余缝与压迫感，保持 1:1 左滑跟手回对话；
+   2. 底部悬浮双胶囊 Dock：左侧高对比「新对话」胶囊 + 右侧「搜索 · 设置」液态玻璃双键胶囊，
+      配合柔和渐进淡出帘（Progressive Fade Veil），彻底消除文字透底穿帮；
+   3. 额度胶囊轻量化归位顶栏（手机端与「远窗」齐平居右、桌面端紧贴顶标下方），
+      内置极细双色进度微线，一眼可见、轻点展开详情；
+   4. 课与列表全面对齐 ChatGPT 光学节奏：左缘 22px 视觉准线、清晰分节小标、
+      课程项配纯黑极简线框图标与克制灰试课键、列表项舒展呼吸感与中性灰选中态。
+   ═══════════════════════════════════════════════════════════════════════════ */
+
+/* 手机全宽纯净画布；iPad 竖屏维持舒适抽屉宽度 */
+@media (max-width:600px){
+  :root{--drawer-w:100%}
+  .app .drawer-cover::before,html.ipad .app .drawer-cover::before{display:none!important}
+}
+@media (min-width:601px) and (max-width:999px){
+  :root{--drawer-w:min(84vw,372px)}
+}
+
+/* ── 顶栏（品牌字标 + 安静连接点 + 无框纯文字轻量额度，28px 左轴光学对齐） ── */
+.app .side .brand{
+  display:flex;align-items:center;flex-wrap:nowrap;gap:6px;
+  padding:calc(16px + env(safe-area-inset-top)) 26px 10px 28px;
+  min-height:calc(56px + env(safe-area-inset-top));
+  flex:none;
+}
+.app .side .brand b{
+  flex:none;font-family:var(--fd);font-size:22px;font-weight:600;
+  letter-spacing:.02em;line-height:1.2;color:#0d0d0d;
+}
+.app .side .brand .conn{
+  margin-left:2px;margin-right:auto;flex:none;
+}
+.app .side .brand .conn.on i{
+  width:5.5px;height:5.5px;opacity:.72;
+}
+
+/* 顶栏无框纯文字额度（去灰底、去边框、去进度条；仅 >=80% 数字轻亮琥珀色） */
+.app .side .brand .quota{
+  position:static!important;inset:auto!important;
+  width:auto!important;max-width:none!important;min-height:0!important;
+  padding:0!important;margin:0!important;border:0!important;
+  background:transparent!important;container-type:normal!important;
+  flex:0 1 auto;min-width:0;z-index:auto;
+}
+.app .side .brand .quota-summary{
+  display:inline-flex!important;flex-direction:row!important;align-items:center!important;
+  flex-wrap:nowrap!important;gap:0!important;
+  width:auto!important;min-width:0!important;max-width:100%!important;
+  height:32px!important;min-height:32px!important;padding:0 6px!important;
+  margin-right:-6px!important;border-radius:8px!important;border:0!important;
+  background:transparent!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  box-shadow:none!important;
+  transition:background .15s ease,opacity .14s ease!important;
+}
+.app .side .brand .quota-summary:active{transform:none;opacity:.58}
+.app .side .brand .quota-row{
+  display:inline-flex!important;flex-direction:row!important;align-items:baseline!important;
+  gap:3.5px!important;width:auto!important;height:auto!important;padding:0!important;
+  font-size:12.5px!important;line-height:1.2!important;
+  border:0!important;white-space:nowrap;
+}
+.app .side .brand .quota-row + .quota-row{
+  border-left:0!important;
+}
+.app .side .brand .quota-row + .quota-row::before{
+  content:"·";margin:0 6px 0 3px;color:rgba(15,23,42,.24);font-weight:400;
+}
+.app .side .brand .quota-row .qn{
+  font-size:12.5px!important;font-weight:400!important;color:#8e8e93!important;
+  letter-spacing:0;
+}
+.app .side .brand .quota-row b{
+  font-size:12.5px!important;font-weight:500!important;color:#6e6e73!important;
+  font-variant-numeric:tabular-nums;text-align:right;
+}
+.app .side .brand .quota-row b.hot{color:var(--amber)!important;font-weight:600!important}
+.app .side .brand .quota-row b.critical{color:var(--red)!important;font-weight:600!important}
+.app .side .brand .quota-row .qbar{display:none!important}
+@media (hover:hover) and (pointer:fine){
+  .app .side .brand .quota-summary:hover{background:rgba(15,23,42,.045)!important}
+}
+
+/* ── 项目筛选条：轻盈全圆角胶囊，首项文字精确落于 28px 左轴 ── */
+.app .side .projbar{padding:2px 0 10px!important}
+.app .side .projbar .pchips{
+  padding:2px 24px 2px 16px!important;gap:4px!important;
+  -webkit-mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 32px),transparent 100%)!important;
+  mask-image:linear-gradient(90deg,#000 0,#000 calc(100% - 32px),transparent 100%)!important;
+}
+.app .side .pchip{
+  height:32px!important;min-height:32px!important;padding:0 12px!important;
+  border-radius:999px!important;border:0!important;background:transparent!important;
+  font-size:13.5px!important;font-weight:400!important;letter-spacing:.005em!important;
+  color:#6e6e73!important;box-shadow:none!important;
+}
+.app .side .pchip.on{
+  background:rgba(15,23,42,.065)!important;color:#0d0d0d!important;font-weight:500!important;
+}
+@media (hover:hover) and (pointer:fine){
+  .app .side .pchip:hover{background:rgba(15,23,42,.045)!important;color:#0d0d0d!important}
+  .app .side .pchip.on:hover{background:rgba(15,23,42,.09)!important}
+}
+
+/* ── 侧栏列表区（1:1 对齐图 1 ChatGPT iOS 实测尺寸：28px 左轴 / 47px 行距 / 32px 段距） ── */
+.app .side .scroll{
+  padding:4px 14px calc(114px + env(safe-area-inset-bottom))!important;
+  -webkit-mask-image:linear-gradient(180deg,#000 0,#000 calc(100% - 116px - env(safe-area-inset-bottom)),transparent calc(100% - 34px - env(safe-area-inset-bottom)))!important;
+  mask-image:linear-gradient(180deg,#000 0,#000 calc(100% - 116px - env(safe-area-inset-bottom)),transparent calc(100% - 34px - env(safe-area-inset-bottom)))!important;
+}
+
+/* 分节小标（课 / 置顶 / 现在 / 今天 / 昨天 / 本周）：对标图 1 的 14.5px Medium 深墨色与舒展大段距 */
+.app .side #list .label,
+.app .side .course-toggle{
+  display:flex;align-items:center;justify-content:space-between;width:100%;
+  padding:32px 14px 10px!important;min-height:0!important;
+  font-family:var(--ff);font-size:14.5px!important;font-weight:500!important;
+  line-height:1.3!important;letter-spacing:.01em!important;
+  color:#1d1d1f!important;
+}
+.app .side #courses .course-toggle,
+.app .side #extSide:empty + #list > .label:first-child{
+  padding-top:14px!important;
+}
+.app .side .course-toggle svg{
+  width:15px;height:15px;color:#8e8e93;opacity:.72;
+  transition:transform .18s var(--ease-out),opacity .16s ease;
+}
+
+/* 课程项与课程库：18px 纯黑极简线框图标 + 12px 间距（呼应图 1 置顶项），右侧试课键收敛为克制中性灰 */
+.app .side .ccard{
+  display:flex;align-items:center;gap:2px!important;
+  padding:0!important;margin:.5px 0!important;border-radius:12px!important;
+  min-height:46px!important;
+  transition:background .15s ease;
+}
+.app .side .ccard .cgo{
+  display:flex!important;align-items:center!important;gap:12px!important;
+  flex:1;min-width:0;text-align:left;
+  padding:11px 6px 11px 14px!important;border-radius:12px!important;min-height:46px!important;
+}
+.app .side .ccard .cgo .cic{
+  width:18px!important;height:18px!important;flex:none;
+  color:#0d0d0d!important;stroke-width:1.85!important;
+}
+.app .side .ccard .nm{
+  font-family:var(--ff);font-size:16.5px!important;font-weight:400!important;line-height:1.42!important;
+  color:#0d0d0d!important;letter-spacing:.006em!important;
+}
+.app .side .ccard .cplay{
+  width:34px!important;height:34px!important;min-width:34px!important;min-height:34px!important;
+  margin-right:6px!important;border-radius:10px!important;
+  display:inline-flex!important;align-items:center!important;justify-content:center!important;
+  color:#8e8e93!important;background:transparent!important;
+  transition:background .14s ease,color .14s ease,transform .14s var(--ease-out);
+}
+.app .side .ccard .cplay svg{width:15px!important;height:15px!important;stroke-width:1.85!important}
+.app .side .ccard .cplay:active{transform:scale(.90);color:#0d0d0d!important}
+.app .side .call{
+  display:flex!important;align-items:center!important;gap:12px!important;width:100%;
+  padding:11px 14px!important;margin:.5px 0!important;border-radius:12px!important;min-height:46px!important;
+  font-family:var(--ff);font-size:15.5px!important;font-weight:400!important;letter-spacing:.006em!important;
+  color:#52525b!important;
+  transition:background .15s ease,color .15s ease;
+}
+.app .side .call .cic{
+  width:18px!important;height:18px!important;flex:none;
+  color:#52525b!important;stroke-width:1.8!important;
+}
+
+/* 对话列表项：纯文字极简行，16.5px Regular 400、47px 步进与克制灰选中态 */
+.app .side #list .item{
+  padding:11px 14px!important;margin:.5px 0!important;
+  border-radius:12px!important;min-height:46px!important;
+  transition:background .14s ease;
+}
+.app .side #list .item.one{min-height:46px!important}
+.app .side #list .item .nm{
+  font-family:var(--ff);font-size:16.5px!important;font-weight:400!important;line-height:1.42!important;
+  color:#0d0d0d!important;letter-spacing:.006em!important;
+}
+.app .side #list .item .st{
+  font-size:13px!important;font-weight:400!important;margin-top:3px!important;letter-spacing:.004em!important;
+}
+.app .side #list .item.sel{
+  background:rgba(15,23,42,.062)!important;box-shadow:none!important;
+}
+.app .side #list .item.sel .nm{
+  color:#0d0d0d!important;font-weight:500!important;
+}
+.app .side #list .item:active,
+.app .side .ccard:active,
+.app .side .call:active{
+  background:rgba(15,23,42,.05)!important;
+}
+
+/* ── 底部悬浮双胶囊 Dock（1:1 呼应图 1 ChatGPT iOS 底部交互区：对称 26px 边距与 110px 玻璃胶囊） ── */
+.app .side .side-dock{
+  position:absolute;left:0;right:0;bottom:0;z-index:4;
+  display:flex;align-items:center;justify-content:space-between;gap:14px;
+  padding:14px 26px calc(16px + env(safe-area-inset-bottom));
+  pointer-events:none;
+}
+/* 底部柔和渐进淡出帘：与毛玻璃底面自然融合，文字滚至底部轻盈消隐 */
+.app .side .side-dock::before{
+  content:"";position:absolute;left:0;right:0;bottom:0;height:96px;z-index:-1;pointer-events:none;
+  background:linear-gradient(
+    to top,
+    rgba(255,255,255,.72) 0%,
+    rgba(255,255,255,.42) 48%,
+    rgba(255,255,255,0) 100%
+  );
+}
+/* 左侧主胶囊「新对话」 */
+.app .side .side-dock .fab,
+.app:not(.in) .side .side-dock .fab,
+.app.in .side .side-dock .fab,
+html.ipad .app .side .side-dock .fab,
+html.ipad .app:not(.in) .side .side-dock .fab,
+html.ipad .app.in .side .side-dock .fab{
+  position:static!important;inset:auto!important;
+  flex:none;width:auto!important;height:48px!important;min-height:48px!important;
+  padding:0 22px 0 18px!important;border-radius:999px!important;border:0!important;
+  display:inline-flex!important;flex-direction:row!important;align-items:center!important;justify-content:center!important;gap:8px!important;
+  background:#111318!important;color:#ffffff!important;
+  font-family:var(--fd);font-size:15.5px!important;font-weight:500!important;line-height:1!important;letter-spacing:.01em!important;
+  white-space:nowrap!important;
+  box-shadow:0 8px 24px -4px rgba(15,23,42,.22),0 2px 6px rgba(15,23,42,.10)!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  opacity:1!important;transform:none!important;visibility:visible!important;
+  pointer-events:auto!important;
+  transition:transform .16s var(--ease-out),background .16s ease,box-shadow .18s ease!important;
+}
+.app .side .side-dock .fab::before,
+.app .side .side-dock .fab::after{display:none!important}
+.app .side .side-dock .fab svg{width:18.5px!important;height:18.5px!important;stroke-width:1.95!important;flex:none}
+.app .side .side-dock .fab span{display:inline-block;line-height:1}
+.app .side .side-dock .fab:active{transform:scale(.95)!important}
+
+/* 右侧液态玻璃双键胶囊（搜索 + 设置与更多，舒展 110px 比例） */
+.app .side .side-dock-glass{
+  pointer-events:auto;flex:none;
+  display:inline-flex;align-items:center;gap:8px;
+  height:48px;padding:4px 7px;border-radius:999px;
+  background:rgba(255,255,255,.82);
+  -webkit-backdrop-filter:saturate(200%) blur(24px);
+  backdrop-filter:saturate(200%) blur(24px);
+  box-shadow:
+    inset 0 1px 0 rgba(255,255,255,.96),
+    inset 0 -.5px 0 rgba(15,23,42,.04),
+    0 0 0 .5px rgba(15,23,42,.08),
+    0 8px 24px -4px rgba(15,23,42,.10),
+    0 2px 6px rgba(15,23,42,.04);
+}
+.app .side .side-dock-glass .icon-btn{
+  position:relative!important;
+  width:44px!important;height:40px!important;min-width:44px!important;min-height:40px!important;
+  padding:0!important;margin:0!important;border:0!important;border-radius:999px!important;
+  display:grid!important;place-items:center!important;
+  background:transparent!important;box-shadow:none!important;
+  -webkit-backdrop-filter:none!important;backdrop-filter:none!important;
+  color:#0d0d0d!important;
+  transition:background .15s ease,transform .14s var(--ease-out),color .15s ease!important;
+}
+.app .side .side-dock-glass .icon-btn::before,
+.app .side .side-dock-glass .icon-btn::after{display:none!important}
+.app .side .side-dock-glass .icon-btn svg{width:20px!important;height:20px!important;stroke-width:1.9!important}
+.app .side .side-dock-glass .icon-btn.on{background:rgba(15,23,42,.08)!important}
+.app .side .side-dock-glass .icon-btn:active{background:rgba(15,23,42,.07)!important;transform:scale(.92)!important}
+
+/* ── 手机 & iPad 竖屏：对标 ChatGPT iOS 2026 真高斯景深虚化 + 毛玻璃绽放 + 侧栏柔滑显影 ──
+   主对话原地微退并做真实连续高斯虚化（0px → 22px，杜绝半透明锐利重影），上方柔光雾面平滑铺开，
+   侧栏内容自左轻盈滑入并由柔焦转为锐利，底部双胶囊原地柔升浮现；左滑 / 点对话 1:1 逆向回收。 */
+@media (max-width:820px), (pointer:coarse) and (max-height:500px){
+  .app .main{
+    z-index:1!important;
+    transform-origin:center center;
+    transition:transform .34s cubic-bezier(.22,1,.36,1),filter .32s cubic-bezier(.22,1,.36,1)!important;
+  }
+  .app.in .main{
+    transform:translate3d(0,0,0) scale(1)!important;
+    filter:blur(0px)!important;
+    pointer-events:auto!important;
+  }
+  .app:not(.in) .main{
+    transform:translate3d(0,0,0) scale(.965)!important;
+    filter:blur(22px)!important;
+    pointer-events:none!important;
+  }
+
+  .app .side-scrim{
+    display:block!important;position:absolute;inset:0;width:100%!important;z-index:2!important;
+    background:rgba(255,255,255,.76)!important;
+    transition:opacity .32s cubic-bezier(.22,1,.36,1)!important;
+    pointer-events:none!important;
+  }
+  .app.in .side-scrim{opacity:0!important}
+  .app:not(.in) .side-scrim{opacity:1!important}
+
+  .app .drawer-cover{
+    position:absolute;top:0;bottom:0;left:var(--drawer-w);right:0;z-index:3!important;
+    background:transparent!important;transform:none!important;
+    transition:opacity .26s ease!important;
+  }
+  .app .drawer-cover::before{display:none!important}
+  .app.in .drawer-cover{opacity:0!important;pointer-events:none!important}
+  .app:not(.in) .drawer-cover{opacity:1!important;pointer-events:auto!important}
+
+  .app .side{
+    z-index:4!important;
+    background:transparent!important;
+    transition:transform .34s cubic-bezier(.22,1,.36,1),opacity .26s cubic-bezier(.22,1,.36,1),filter .28s cubic-bezier(.22,1,.36,1),visibility 0s linear 0s!important;
+  }
+  .app.in .side{
+    transform:translate3d(-22%,0,0)!important;opacity:0!important;filter:blur(4px);visibility:hidden;pointer-events:none!important;
+    transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .20s ease,filter .22s ease,visibility 0s linear .28s!important;
+  }
+  .app:not(.in) .side{
+    transform:translate3d(0,0,0)!important;opacity:1!important;filter:none;visibility:visible;pointer-events:auto!important;
+  }
+
+  .app .side .side-dock{
+    transition:transform .36s cubic-bezier(.22,1,.36,1),opacity .26s cubic-bezier(.22,1,.36,1);
+    will-change:transform,opacity;
+  }
+  .app.in .side .side-dock{
+    transform:translate3d(10px,14px,0) scale(.92);opacity:0;
+    transition:transform .24s cubic-bezier(.22,1,.36,1),opacity .18s ease;
+  }
+  .app:not(.in) .side .side-dock{
+    transform:translate3d(0,0,0) scale(1);opacity:1;
+    transition-delay:.03s;
+  }
+  .app.in .side .side-dock .fab,
+  .app.in .side .side-dock-glass{pointer-events:none!important}
+  .app.nav-anim .main,.app.nav-dragging .main{will-change:transform,filter}
+  .app.nav-anim .side,.app.nav-dragging .side{will-change:transform,opacity,filter}
+  .app.nav-dragging .side,
+  .app.nav-dragging .side .side-dock,
+  .app.nav-instant .side,
+  .app.nav-instant .side .side-dock{transition:none!important;transition-delay:0s!important}
+  .app.nav-dragging .side{visibility:visible!important}
+}
+@media (max-width:999px){
+  html.ipad .app .main{
+    z-index:1!important;
+    transform-origin:center center;
+    transition:transform .34s cubic-bezier(.22,1,.36,1),filter .32s cubic-bezier(.22,1,.36,1)!important;
+  }
+  html.ipad .app.in .main{
+    transform:translate3d(0,0,0) scale(1)!important;
+    filter:blur(0px)!important;
+    pointer-events:auto!important;
+  }
+  html.ipad .app:not(.in) .main{
+    transform:translate3d(0,0,0) scale(.965)!important;
+    filter:blur(22px)!important;
+    pointer-events:none!important;
+  }
+
+  html.ipad .app .side-scrim{
+    display:block!important;position:absolute;inset:0;width:100%!important;z-index:2!important;
+    background:rgba(255,255,255,.76)!important;
+    transition:opacity .32s cubic-bezier(.22,1,.36,1)!important;
+    pointer-events:none!important;
+  }
+  html.ipad .app.in .side-scrim{opacity:0!important}
+  html.ipad .app:not(.in) .side-scrim{opacity:1!important}
+
+  html.ipad .app .drawer-cover{
+    position:absolute;top:0;bottom:0;left:var(--drawer-w);right:0;z-index:3!important;
+    background:transparent!important;transform:none!important;
+    transition:opacity .26s ease!important;
+  }
+  html.ipad .app .drawer-cover::before{display:none!important}
+  html.ipad .app.in .drawer-cover{opacity:0!important;pointer-events:none!important}
+  html.ipad .app:not(.in) .drawer-cover{opacity:1!important;pointer-events:auto!important}
+
+  html.ipad .app .side{
+    z-index:4!important;
+    background:transparent!important;
+    transition:transform .34s cubic-bezier(.22,1,.36,1),opacity .26s cubic-bezier(.22,1,.36,1),filter .28s cubic-bezier(.22,1,.36,1),visibility 0s linear 0s!important;
+  }
+  html.ipad .app.in .side{
+    transform:translate3d(-22%,0,0)!important;opacity:0!important;filter:blur(4px);visibility:hidden;pointer-events:none!important;
+    transition:transform .28s cubic-bezier(.22,1,.36,1),opacity .20s ease,filter .22s ease,visibility 0s linear .28s!important;
+  }
+  html.ipad .app:not(.in) .side{
+    transform:translate3d(0,0,0)!important;opacity:1!important;filter:none;visibility:visible;pointer-events:auto!important;
+  }
+  html.ipad .app .side .side-dock{
+    transition:transform .36s cubic-bezier(.22,1,.36,1),opacity .26s cubic-bezier(.22,1,.36,1);
+    will-change:transform,opacity;
+  }
+  html.ipad .app.in .side .side-dock{
+    transform:translate3d(10px,14px,0) scale(.92);opacity:0;
+    transition:transform .24s cubic-bezier(.22,1,.36,1),opacity .18s ease;
+  }
+  html.ipad .app:not(.in) .side .side-dock{
+    transform:translate3d(0,0,0) scale(1);opacity:1;
+    transition-delay:.03s;
+  }
+  html.ipad .app.in .side .side-dock .fab,
+  html.ipad .app.in .side .side-dock-glass{pointer-events:none!important}
+  html.ipad .app.nav-anim .main,html.ipad .app.nav-dragging .main{will-change:transform,filter}
+  html.ipad .app.nav-anim .side,html.ipad .app.nav-dragging .side{will-change:transform,opacity,filter}
+  html.ipad .app.nav-dragging .side,
+  html.ipad .app.nav-dragging .side .side-dock,
+  html.ipad .app.nav-instant .side,
+  html.ipad .app.nav-instant .side .side-dock{transition:none!important;transition-delay:0s!important}
+  html.ipad .app.nav-dragging .side{visibility:visible!important}
+}
+
+/* ── 桌面端（>=821px）与 iPad 横屏双栏（>=1000px）同步精修（统一 20px 左轴与自然中文呼吸） ── */
+@media (min-width:821px){
+  html:not(.ipad) .app .side .brand{
+    flex-wrap:nowrap;gap:6px;
+    padding:16px 50px 8px 20px;min-height:52px;
+  }
+  html:not(.ipad) .app .side .brand b{font-size:19px}
+  html:not(.ipad) .app .side .brand .quota-summary{
+    height:30px!important;min-height:30px!important;padding:0 5px!important;margin-right:-2px!important;
+  }
+  html:not(.ipad) .app .side .brand .quota-row{font-size:11.5px!important}
+  html:not(.ipad) .app .side .brand .quota-row .qn,
+  html:not(.ipad) .app .side .brand .quota-row b{font-size:11.5px!important}
+  html:not(.ipad) .app .side .brand .quota-row + .quota-row::before{margin:0 5px 0 2px}
+  html:not(.ipad) .app .side .projbar .pchips{padding:2px 14px 2px 10px!important}
+  html:not(.ipad) .app .side .pchip{height:28px!important;min-height:28px!important;padding:0 10px!important;font-size:12.5px!important}
+  html:not(.ipad) .app .side .scroll{
+    padding:2px 10px 86px!important;
+    -webkit-mask-image:linear-gradient(180deg,#000 0,#000 calc(100% - 76px),transparent calc(100% - 12px))!important;
+    mask-image:linear-gradient(180deg,#000 0,#000 calc(100% - 76px),transparent calc(100% - 12px))!important;
+  }
+  html:not(.ipad) .app .side #list .label,
+  html:not(.ipad) .app .side .course-toggle{
+    padding:20px 10px 6px!important;font-size:12.5px!important;font-weight:500!important;
+    color:#52525b!important;letter-spacing:.01em!important;
+  }
+  html:not(.ipad) .app .side #courses .course-toggle,
+  html:not(.ipad) .app .side #extSide:empty + #list > .label:first-child{
+    padding-top:8px!important;
+  }
+  html:not(.ipad) .app .side .ccard{min-height:36px!important;border-radius:10px!important}
+  html:not(.ipad) .app .side .ccard .cgo{
+    padding:7.5px 6px 7.5px 10px!important;gap:9px!important;min-height:36px!important;border-radius:10px!important;
+  }
+  html:not(.ipad) .app .side .ccard .cgo .cic{width:16px!important;height:16px!important}
+  html:not(.ipad) .app .side .ccard .nm{font-size:14px!important;font-weight:400!important;letter-spacing:.004em!important}
+  html:not(.ipad) .app .side .ccard .cplay{width:28px!important;height:28px!important;min-width:28px!important;min-height:28px!important;border-radius:8px!important}
+  html:not(.ipad) .app .side .call{
+    padding:7.5px 10px!important;gap:9px!important;min-height:36px!important;
+    border-radius:10px!important;font-size:13.2px!important;
+  }
+  html:not(.ipad) .app .side .call .cic{width:15.5px!important;height:15.5px!important}
+  html:not(.ipad) .app .side #list .item,
+  html:not(.ipad) .app .side #list .item.one{
+    padding:7.5px 10px!important;min-height:36px!important;border-radius:10px!important;
+  }
+  html:not(.ipad) .app .side #list .item .nm{font-size:14px!important;font-weight:400!important;letter-spacing:.004em!important}
+  html:not(.ipad) .app .side .side-dock{padding:10px 16px 14px}
+  html:not(.ipad) .app .side .side-dock::before{
+    height:92px;
+    background:linear-gradient(to top,#f9f9f9 0%,rgba(249,249,249,.94) 38%,rgba(249,249,249,.55) 72%,rgba(249,249,249,0) 100%);
+  }
+  html:not(.ipad) .app .side .side-dock .fab{
+    height:42px!important;min-height:42px!important;padding:0 16px 0 13px!important;
+    font-size:14px!important;gap:7px!important;
+  }
+  html:not(.ipad) .app .side .side-dock .fab svg{width:16.5px!important;height:16.5px!important}
+  html:not(.ipad) .app .side .side-dock-glass{height:42px;padding:3px 5px;gap:4px}
+  html:not(.ipad) .app .side .side-dock-glass .icon-btn{
+    width:38px!important;height:36px!important;min-width:38px!important;min-height:36px!important;
+  }
+  html:not(.ipad) .app .side .side-dock-glass .icon-btn svg{width:17.5px!important;height:17.5px!important}
+  @media (hover:hover) and (pointer:fine){
+    html:not(.ipad) .app .side .side-dock .fab:hover{background:#232730!important}
+    html:not(.ipad) .app .side .side-dock-glass .icon-btn:hover{background:rgba(15,23,42,.06)!important}
+    html:not(.ipad) .app .side .ccard .cplay:hover{background:rgba(15,23,42,.07)!important;color:#0d0d0d!important}
+  }
+}
+@media (min-width:1000px){
+  html.ipad .app .side .brand{
+    flex-wrap:nowrap;gap:6px;
+    padding:calc(14px + env(safe-area-inset-top)) 50px 8px 20px;min-height:52px;
+  }
+  html.ipad .app .side .brand .quota-summary{
+    height:30px!important;min-height:30px!important;padding:0 5px!important;margin-right:-2px!important;
+  }
+  html.ipad .app .side .projbar .pchips{padding:2px 14px 2px 10px!important}
+  html.ipad .app .side .scroll{padding:2px 10px calc(86px + env(safe-area-inset-bottom))!important}
+  html.ipad .app .side #list .label,
+  html.ipad .app .side .course-toggle{padding:20px 10px 6px!important;font-size:13px!important;color:#52525b!important}
+  html.ipad .app .side .side-dock{padding:10px 16px calc(14px + env(safe-area-inset-bottom))}
+  html.ipad .app .side .side-dock::before{
+    height:96px;
+    background:linear-gradient(to top,#f9f9f9 0%,rgba(249,249,249,.94) 38%,rgba(249,249,249,.55) 72%,rgba(249,249,249,0) 100%);
+  }
+  html.ipad .app .side .side-dock .fab{
+    height:44px!important;min-height:44px!important;padding:0 17px 0 14px!important;font-size:14.5px!important;
+  }
+  html.ipad .app .side .side-dock-glass{height:44px;padding:3px 5px;gap:4px}
+  html.ipad .app .side .side-dock-glass .icon-btn{
+    width:40px!important;height:38px!important;min-width:40px!important;min-height:38px!important;
+  }
+}
+/* 桌面端侧栏收窄时：极轻文字自然收紧间距，极窄（<272px）收起「新对话」文字 */
+@container sidebar (width < 292px){
+  .app .side .brand{padding-left:14px!important;padding-right:44px!important}
+  .app .side .brand .quota-row{gap:2px!important}
+  .app .side .brand .quota-row .qn,
+  .app .side .brand .quota-row b{font-size:11px!important}
+  .app .side .brand .quota-row + .quota-row::before{margin:0 4px 0 2px}
+}
+@container sidebar (width < 272px){
+  .app .side .brand .quota-row .qn{display:none!important}
+  .app .side .side-dock .fab{width:42px!important;padding:0!important;gap:0!important}
+  .app .side .side-dock .fab span{display:none!important}
+  .app .side .side-dock .fab svg{width:18px!important;height:18px!important}
+}
+
+/* ── 深色模式完整同步 ── */
+@media (prefers-color-scheme:dark){
+  @media (max-width:820px), (pointer:coarse) and (max-height:500px){
+    .app .side-scrim{background:rgba(11,13,16,.78)!important}
+    .app .side{background:transparent!important}
+  }
+  @media (max-width:999px){
+    html.ipad .app .side-scrim{background:rgba(11,13,16,.78)!important}
+    html.ipad .app .side{background:transparent!important}
+  }
+  .app .side .brand b{color:#f3f4f6}
+  .app .side .brand .quota-row + .quota-row::before{color:rgba(255,255,255,.22)}
+  .app .side .brand .quota-row .qn{color:#8e8e93!important}
+  .app .side .brand .quota-row b{color:#a1a1aa!important}
+  .app .side .pchip{color:#9ca3af!important}
+  .app .side .pchip.on{background:rgba(255,255,255,.12)!important;color:#f3f4f6!important}
+  .app .side #list .label,
+  .app .side .course-toggle{color:#d4d4d8!important}
+  @media (min-width:821px){
+    html:not(.ipad) .app .side #list .label,
+    html:not(.ipad) .app .side .course-toggle{color:#9ca3af!important}
+  }
+  @media (min-width:1000px){
+    html.ipad .app .side #list .label,
+    html.ipad .app .side .course-toggle{color:#9ca3af!important}
+  }
+  .app .side .ccard .cgo .cic,
+  .app .side .ccard .nm,
+  .app .side #list .item .nm{color:#f3f4f6!important}
+  .app .side .ccard .cplay{color:#9ca3af!important}
+  .app .side .call,
+  .app .side .call .cic{color:#9ca3af!important}
+  .app .side #list .item.sel{background:rgba(255,255,255,.10)!important}
+  .app .side #list .item.sel .nm{color:#ffffff!important}
+  .app .side #list .item:active,
+  .app .side .ccard:active,
+  .app .side .call:active{background:rgba(255,255,255,.07)!important}
+  .app .side .side-dock::before{
+    background:linear-gradient(
+      to top,
+      rgba(11,13,16,.76) 0%,
+      rgba(11,13,16,.44) 48%,
+      rgba(11,13,16,0) 100%
+    );
+  }
+  @media (min-width:821px){
+    html:not(.ipad) .app .side .side-dock::before{
+      background:linear-gradient(to top,#111318 0%,rgba(17,19,24,.94) 38%,rgba(17,19,24,.55) 72%,rgba(17,19,24,0) 100%);
+    }
+  }
+  @media (min-width:1000px){
+    html.ipad .app .side .side-dock::before{
+      background:linear-gradient(to top,#111318 0%,rgba(17,19,24,.94) 38%,rgba(17,19,24,.55) 72%,rgba(17,19,24,0) 100%);
+    }
+  }
+  .app .side .side-dock .fab,
+  .app:not(.in) .side .side-dock .fab,
+  .app.in .side .side-dock .fab,
+  html.ipad .app .side .side-dock .fab,
+  html.ipad .app:not(.in) .side .side-dock .fab,
+  html.ipad .app.in .side .side-dock .fab{
+    background:#f3f4f6!important;color:#0d0f12!important;
+    box-shadow:0 8px 24px -4px rgba(0,0,0,.52),0 2px 6px rgba(0,0,0,.30)!important;
+  }
+  .app .side .side-dock-glass{
+    background:rgba(30,36,46,.76);
+    box-shadow:
+      inset 0 1px 0 rgba(255,255,255,.16),
+      inset 0 -.5px 0 rgba(0,0,0,.22),
+      0 0 0 .5px rgba(255,255,255,.12),
+      0 10px 28px -4px rgba(0,0,0,.52);
+  }
+  .app .side .side-dock-glass .icon-btn{color:#f3f4f6!important}
+  .app .side .side-dock-glass .icon-btn.on{background:rgba(255,255,255,.12)!important}
+  .app .side .side-dock-glass .icon-btn:active{background:rgba(255,255,255,.10)!important}
+  @media (hover:hover) and (pointer:fine){
+    .app .side .brand .quota-summary:hover{background:rgba(255,255,255,.07)!important}
+    .app .side .pchip:hover{background:rgba(255,255,255,.06)!important;color:#f3f4f6!important}
+    .app .side .pchip.on:hover{background:rgba(255,255,255,.15)!important}
+    .app .side .side-dock .fab:hover{background:#ffffff!important}
+    .app .side .side-dock-glass .icon-btn:hover{background:rgba(255,255,255,.10)!important}
+    .app .side .ccard .cplay:hover{background:rgba(255,255,255,.10)!important;color:#ffffff!important}
+  }
+}
+
+/* ═══════════════════════════════════════════════════════════════════════════
+   输入框横向附件预览条（68px 圆角方图卡 + 精致文件卡 + 内嵌柔雾关闭键）
+   ═══════════════════════════════════════════════════════════════════════════ */
+@keyframes rwThumbIn{
+  from{opacity:0;transform:scale(.92)}
+  to{opacity:1;transform:scale(1)}
+}
+
+/* 横向可滑附件预览条：统一 68px 方形圆角图卡 + 精致文件卡 + 内嵌柔雾关闭键 */
+.composer .thumbs{
+  display:flex!important;flex-wrap:nowrap!important;align-items:center!important;
+  gap:10px!important;padding:4px 4px 10px!important;margin:0!important;
+  overflow-x:auto!important;overflow-y:visible!important;
+  scrollbar-width:none;-webkit-overflow-scrolling:touch;
+}
+.composer .thumbs[hidden]{display:none!important}
+.composer .thumbs::-webkit-scrollbar{display:none}
+.composer .thumbs .thumb{
+  position:relative;flex:none;margin:0;
+  animation:rwThumbIn .16s cubic-bezier(.22,1,.36,1);
+}
+.composer .thumbs .thumb-img{
+  width:68px;height:68px;border-radius:14px;overflow:hidden;
+  background:rgba(15,23,42,.04);
+  box-shadow:inset 0 0 0 .5px rgba(15,23,42,.10),0 2px 8px -2px rgba(15,23,42,.08);
+}
+.composer .thumbs .thumb-img img{
+  width:100%!important;height:100%!important;object-fit:cover!important;
+  border-radius:0!important;display:block;cursor:zoom-in;
+  transition:transform .18s var(--ease-out);
+}
+.composer .thumbs .thumb-img:active img{transform:scale(.96)}
+.composer .thumbs .thumb.chipf{
+  display:inline-flex!important;align-items:center!important;gap:10px!important;
+  height:68px!important;min-width:158px;max-width:214px;
+  padding:10px 30px 10px 10px!important;border-radius:14px!important;border:0!important;
+  background:rgba(15,23,42,.042)!important;
+  box-shadow:inset 0 0 0 .5px rgba(15,23,42,.07)!important;
+}
+.composer .thumbs .chipf-ic{
+  width:38px;height:38px;border-radius:10px;flex:none;
+  display:grid;place-items:center;
+  background:rgba(255,255,255,.88);color:#1d1d1f;
+  box-shadow:0 1px 3px rgba(15,23,42,.06);
+}
+.composer .thumbs .chipf-ic svg{width:18px;height:18px;stroke-width:1.8}
+.composer .thumbs .chipf-tx{
+  min-width:0;flex:1;display:flex;flex-direction:column;gap:2px;
+}
+.composer .thumbs .chipf-nm{
+  font-size:13px;font-weight:500;line-height:1.3;color:#0d0d0d;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.composer .thumbs .chipf-meta{
+  font-size:11.5px;font-weight:400;line-height:1.2;color:#8e8e93;
+  font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.composer .thumbs .thumb-x{
+  position:absolute!important;top:4px!important;right:4px!important;
+  width:22px!important;height:22px!important;min-width:22px!important;min-height:22px!important;
+  padding:0!important;border:0!important;border-radius:50%!important;
+  display:grid!important;place-items:center!important;
+  background:rgba(17,19,24,.70)!important;color:#ffffff!important;
+  -webkit-backdrop-filter:blur(8px);backdrop-filter:blur(8px);
+  box-shadow:0 1px 4px rgba(0,0,0,.18)!important;
+  transition:transform .14s var(--ease-out),background .14s ease!important;
+}
+.composer .thumbs .thumb-x::after{
+  content:"";position:absolute;inset:-6px;
+}
+.composer .thumbs .thumb-x svg{width:12px!important;height:12px!important;stroke-width:2.4!important}
+.composer .thumbs .thumb-x:active{transform:scale(.88)}
+.composer .thumbs .thumb.chipf .thumb-x{
+  top:6px!important;right:6px!important;
+  width:20px!important;height:20px!important;min-width:20px!important;min-height:20px!important;
+  background:rgba(15,23,42,.10)!important;color:#52525b!important;box-shadow:none!important;
+}
+.composer .thumbs .thumb-loading{
+  width:68px;height:68px;border-radius:14px;
+  display:grid;place-items:center;
+  background:rgba(15,23,42,.045);color:var(--mute);
+}
+@media (hover:hover) and (pointer:fine){
+  .composer .thumbs .thumb-x:hover{background:rgba(17,19,24,.88)!important}
+  .composer .thumbs .thumb.chipf .thumb-x:hover{background:rgba(15,23,42,.18)!important;color:#0d0d0d!important}
+}
+@media (prefers-reduced-motion:reduce){
+  .composer .thumbs .thumb{animation:none!important}
+}
+@media (prefers-color-scheme:dark){
+  .composer .thumbs .thumb-img{
+    background:rgba(255,255,255,.06);
+    box-shadow:inset 0 0 0 .5px rgba(255,255,255,.14),0 2px 10px rgba(0,0,0,.35);
+  }
+  .composer .thumbs .thumb.chipf{
+    background:rgba(255,255,255,.07)!important;
+    box-shadow:inset 0 0 0 .5px rgba(255,255,255,.10)!important;
+  }
+  .composer .thumbs .chipf-ic{background:rgba(255,255,255,.10);color:#f3f4f6;box-shadow:none}
+  .composer .thumbs .chipf-nm{color:#f3f4f6}
+  .composer .thumbs .chipf-meta{color:#9ca3af}
+  .composer .thumbs .thumb.chipf .thumb-x{
+    background:rgba(255,255,255,.12)!important;color:#d1d5db!important;
+  }
+  .composer .thumbs .thumb-loading{background:rgba(255,255,255,.07)}
+  @media (hover:hover) and (pointer:fine){
+    .composer .thumbs .thumb.chipf .thumb-x:hover{background:rgba(255,255,255,.20)!important;color:#ffffff!important}
+  }
+}

@@ -4,6 +4,7 @@ from __future__ import annotations
 from ..memory_language import eligible
 
 import asyncio
+import os
 import shutil
 import html
 import json
@@ -21,6 +22,26 @@ from ..folders import display
 from .common import _md
 
 log = logging.getLogger(__name__)
+
+# 预览时由浏览器/iOS AVFoundation 直接加载的文件类型：显式给标准 MIME，避免 macOS 把 .m4a 猜成 audio/mp4a-latm
+_INLINE_MIME = {
+    ".pdf": "application/pdf",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+    ".ogg": "audio/ogg",
+    ".mp4": "video/mp4",
+    ".m4v": "video/mp4",
+    ".mov": "video/quicktime",
+    ".webm": "video/webm",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+}
 
 
 class TurnsMixin:
@@ -52,6 +73,12 @@ class TurnsMixin:
         }
         self.turns_dir.mkdir(parents=True, exist_ok=True)
         (self.turns_dir / f"{tid}.json").write_text(json.dumps(rec, ensure_ascii=False))
+        self._turns_dir_cache = None
+        if (sk_cache := getattr(self, "_search_key_cache", None)) is not None:
+            try:
+                sk_cache.pop(int(tid.split("-")[0]), None)
+            except ValueError:
+                pass
         return tid
 
     def _turn_links(self, files: list[str], turn) -> list[dict]:
@@ -138,11 +165,15 @@ class TurnsMixin:
         if not r or not (path := self._attachments(r, "files").get(i)):
             raise web.HTTPNotFound()
         name = path.name
-        inline = Path(name).suffix.lower() == ".pdf" and request.query.get("download") != "1"
-        return web.FileResponse(path, headers={
+        mime = _INLINE_MIME.get(Path(name).suffix.lower())
+        inline = bool(mime) and request.query.get("download") != "1"
+        headers = {
             "Cache-Control": "private, no-cache",
-            **({"Content-Type": "application/pdf"} if inline else {}),
-            "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name)}"})
+            "Content-Disposition": f"{'inline' if inline else 'attachment'}; filename*=UTF-8''{quote(name)}",
+        }
+        if mime:
+            headers["Content-Type"] = mime
+        return web.FileResponse(path, headers=headers)
 
     # ---------- PDF 在手机上看：转成一页页图片（iPhone 的网页里直接放 PDF 只显示第一页、还缩不全） ----------
     def _pdf_dir(self, request: web.Request) -> tuple[Path, Path]:
@@ -177,9 +208,38 @@ class TurnsMixin:
         return web.FileResponse(out / name, headers={"Cache-Control": "private, no-cache"})
 
     # ---------- 网页对话框的接口 ----------
+    def _turn_files_map(self) -> dict[int, list[Path]]:
+        """单次 scandir 缓存 turns 目录（按目录 mtime/size 失效），避免搜索时对上千会话重复 glob。"""
+        try:
+            st = self.turns_dir.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return {}
+        cached = getattr(self, "_turns_dir_cache", None)
+        if cached and cached[0] == sig:
+            return cached[1]
+        grouped: dict[int, list[tuple[int, Path]]] = {}
+        try:
+            with os.scandir(self.turns_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith(".json"):
+                        continue
+                    dash = name.find("-")
+                    if dash <= 0:
+                        continue
+                    num_s, ts_s = name[:dash], name[dash + 1:-5]
+                    if num_s.isdigit() and ts_s.isdigit():
+                        grouped.setdefault(int(num_s), []).append((int(ts_s), Path(entry.path)))
+        except OSError:
+            return {}
+        by_num = {n: [p for _, p in sorted(items, key=lambda x: x[0])] for n, items in grouped.items()}
+        self._turns_dir_cache = (sig, by_num)
+        return by_num
+
     def _turn_paths(self, num: int) -> list[Path]:
         s = self.bridge.registry.get(num) if self.bridge and hasattr(self.bridge, "registry") else None
         inherited = getattr(s, "codex_records", [])
         hidden = set(getattr(s, "codex_hidden", []))
-        own = sorted(self.turns_dir.glob(f"{num}-*.json"), key=lambda p: int(p.stem.split("-")[1]))
+        own = self._turn_files_map().get(num, ())
         return [self.turns_dir / (tid + ".json") for tid in inherited if re.fullmatch(r"\d+-\d+", tid) and tid not in hidden] + [p for p in own if p.stem not in hidden]

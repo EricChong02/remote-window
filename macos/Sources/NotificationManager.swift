@@ -16,11 +16,26 @@ struct WorkspaceSnapshot: Equatable {
     let errorCount: Int
     let runningCount: Int
     let unreadCount: Int
+    let unreadSessionNums: Set<Int>
     let activeSessionNum: Int?
+    let activeSessionTitle: String
     let highlights: [SessionSummary]
 
     var badgeCount: Int {
         awaitingCount + errorCount + unreadCount
+    }
+
+    func withUnreadCount(_ count: Int) -> WorkspaceSnapshot {
+        WorkspaceSnapshot(
+            awaitingCount: awaitingCount,
+            errorCount: errorCount,
+            runningCount: runningCount,
+            unreadCount: count,
+            unreadSessionNums: unreadSessionNums,
+            activeSessionNum: activeSessionNum,
+            activeSessionTitle: activeSessionTitle,
+            highlights: highlights
+        )
     }
 
     static let empty = WorkspaceSnapshot(
@@ -28,7 +43,9 @@ struct WorkspaceSnapshot: Equatable {
         errorCount: 0,
         runningCount: 0,
         unreadCount: 0,
+        unreadSessionNums: [],
         activeSessionNum: nil,
+        activeSessionTitle: "",
         highlights: []
     )
 }

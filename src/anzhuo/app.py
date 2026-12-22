@@ -198,7 +198,7 @@ class Bridge:
             return False
         if self.runner.compacting(s.num):
             return False
-        tok_limit = max(0, int(getattr(self.cfg, "gemini_auto_compact_tokens", 300_000) or 0))
+        tok_limit = max(0, int(getattr(self.cfg, "gemini_auto_compact_tokens", 500_000) or 0))
         pct_limit = max(0, int(getattr(self.cfg, "gemini_auto_compact_pct", 65) or 0))
         if not tok_limit and not pct_limit:
             return False

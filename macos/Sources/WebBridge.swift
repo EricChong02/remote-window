@@ -4,6 +4,8 @@ import WebKit
 protocol WebBridgeDelegate: AnyObject {
     func webBridgeDidRequestWindowDrag()
     func webBridgeDidRequestWindowZoom()
+    func webBridgeDidRequestNewWindow(sessionNum: Int?)
+    func webBridgeDidUpdateActiveSession(num: Int?, title: String)
     func webBridgeDidUpdateSnapshot(_ snapshot: WorkspaceSnapshot)
     func webBridgeDidTriggerNotification(num: Int, name: String, status: String, word: String, detail: String)
 }
@@ -31,12 +33,21 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
             delegate?.webBridgeDidRequestWindowDrag()
         case "zoom":
             delegate?.webBridgeDidRequestWindowZoom()
+        case "openWindow":
+            let num = body["num"] as? Int ?? 0
+            delegate?.webBridgeDidRequestNewWindow(sessionNum: num > 0 ? num : nil)
+        case "active":
+            let num = body["num"] as? Int ?? 0
+            let title = body["title"] as? String ?? ""
+            delegate?.webBridgeDidUpdateActiveSession(num: num > 0 ? num : nil, title: title)
         case "snapshot":
             let awaiting = body["awaiting"] as? Int ?? 0
             let errors = body["errors"] as? Int ?? 0
             let running = body["running"] as? Int ?? 0
             let unread = body["unread"] as? Int ?? 0
+            let unreadNums = Set((body["unreadNums"] as? [Int] ?? []).filter { $0 > 0 })
             let activeNum = body["activeNum"] as? Int
+            let activeTitle = body["activeTitle"] as? String ?? ""
             let rawItems = body["highlights"] as? [[String: Any]] ?? []
             let highlights = rawItems.compactMap { item -> SessionSummary? in
                 guard let num = item["num"] as? Int else { return nil }
@@ -55,7 +66,9 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
                 errorCount: errors,
                 runningCount: running,
                 unreadCount: unread,
+                unreadSessionNums: unreadNums,
                 activeSessionNum: (activeNum ?? 0) > 0 ? activeNum : nil,
+                activeSessionTitle: activeTitle,
                 highlights: highlights
             )
             delegate?.webBridgeDidUpdateSnapshot(snap)
@@ -148,9 +161,49 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
     }
   }, true);
 
-  // 3. 状态快照与原生系统通知桥接（零侵入挂载在远窗 XE 扩展点上）
+  // 3. 状态快照、活跃对话标题与原生系统通知桥接（零侵入挂载在远窗 XE 扩展点上）
   let prevMap = null;
   let lastNotified = new Map();
+  let lastSessionList = [];
+  const titleByNum = new Map();
+  let lastActiveSent = '';
+
+  const currentActiveNum = () => {
+    try {
+      if (typeof sel === 'number' && sel > 0) return sel;
+    } catch (_) {}
+    const m = location.hash.match(/^#s(\d+)/);
+    if (m) return Number(m[1]) || 0;
+    const item = document.querySelector('#list .item.sel[data-n]');
+    if (item) return Number(item.dataset.n) || 0;
+    return 0;
+  };
+
+  const currentActiveTitle = activeNum => {
+    if (activeNum > 0) {
+      const fromMap = titleByNum.get(activeNum);
+      if (fromMap) return fromMap;
+      const found = lastSessionList.find(s => Number(s.num) === activeNum);
+      if (found && found.name) return String(found.name);
+      const itemTitle = document.querySelector(`#list .item[data-n="${activeNum}"] .nm`);
+      if (itemTitle && itemTitle.textContent) return itemTitle.textContent.trim();
+      return `#${activeNum}`;
+    }
+    if (document.querySelector('#main .newv')) return '新对话';
+    if (document.querySelector('#adm')) return '管理';
+    return '';
+  };
+
+  const emitActive = (overrideNum, overrideTitle) => {
+    const num = typeof overrideNum === 'number' ? overrideNum : currentActiveNum();
+    const title = typeof overrideTitle === 'string' && overrideTitle.trim()
+      ? overrideTitle.trim()
+      : currentActiveTitle(num);
+    const sig = `${num}:${title}`;
+    if (sig === lastActiveSent) return;
+    lastActiveSent = sig;
+    post({ type: 'active', num, title });
+  };
 
   const statusWord = s => {
     if (s.status === 'awaiting') return (s.detail || '').startsWith('等你确认') ? '等你确认' : '等你定';
@@ -179,24 +232,34 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
 
   const emitSnapshot = list => {
     if (!Array.isArray(list)) return;
-    const activeNum = (() => {
-      const m = location.hash.match(/^#s(\d+)/);
-      return m ? Number(m[1]) : 0;
-    })();
+    lastSessionList = list;
+    for (const s of list) {
+      const n = Number(s.num) || 0;
+      if (n > 0 && s.name) titleByNum.set(n, String(s.name));
+    }
+
+    const activeNum = currentActiveNum();
+    const activeTitle = currentActiveTitle(activeNum);
+    lastActiveSent = `${activeNum}:${activeTitle}`;
 
     let awaiting = 0, errors = 0, running = 0, unread = 0;
+    const unreadNums = [];
     const highlights = [];
 
     for (const s of list) {
       const st = s.status || 'idle';
+      const num = Number(s.num) || 0;
       if (st === 'awaiting') awaiting++;
       else if (st === 'error') errors++;
       else if (st === 'running' || st === 'queued') running++;
-      if (s.unread && s.num !== activeNum && st !== 'awaiting' && st !== 'error') unread++;
+      if (s.unread && st !== 'awaiting' && st !== 'error') {
+        if (num > 0) unreadNums.push(num);
+        if (num !== activeNum) unread++;
+      }
 
       if (['awaiting', 'error', 'running', 'queued', 'paused'].includes(st) || s.unread) {
         highlights.push({
-          num: Number(s.num) || 0,
+          num,
           name: String(s.name || ''),
           status: st,
           detail: String(s.detail || ''),
@@ -226,17 +289,52 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
       errors,
       running,
       unread,
+      unreadNums,
       activeNum,
+      activeTitle,
       highlights: highlights.slice(0, 8)
     });
   };
 
+  const wrapNav = (fnName) => {
+    const flag = `__rwWrap_${fnName}`;
+    if (typeof window[fnName] === 'function' && !window[flag]) {
+      window[flag] = true;
+      const orig = window[fnName];
+      window[fnName] = function() {
+        const ret = orig.apply(this, arguments);
+        queueMicrotask(() => emitActive());
+        return ret;
+      };
+    }
+  };
+
+  const getXE = () => {
+    try {
+      if (typeof XE !== 'undefined' && XE) return XE;
+    } catch (_) {}
+    return window.XE;
+  };
+
   const attachHooks = () => {
-    if (window.XE && typeof window.XE.on === 'function' && !window.__rwXEHooks) {
+    const xe = getXE();
+    if (xe && typeof xe.on === 'function' && !window.__rwXEHooks) {
       window.__rwXEHooks = true;
-      window.XE.on('sessions', d => {
+      xe.on('sessions', d => {
         if (d && Array.isArray(d.sessions)) emitSnapshot(d.sessions);
       });
+      xe.on('thread', d => {
+        if (d && d.num) {
+          const n = Number(d.num) || 0;
+          if (n > 0 && d.name) titleByNum.set(n, String(d.name));
+          emitActive(n, d.name ? String(d.name) : '');
+        }
+      });
+      try {
+        if (typeof sessions !== 'undefined' && Array.isArray(sessions) && sessions.length > 0) {
+          emitSnapshot(sessions);
+        }
+      } catch (_) {}
     }
     if (typeof window.notice === 'function' && !window.__rwNoticeWrapped) {
       window.__rwNoticeWrapped = true;
@@ -246,13 +344,20 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
         return origNotice.apply(this, arguments);
       };
     }
+    wrapNav('openSession');
+    wrapNav('openNew');
+    wrapNav('openAdmin');
+    wrapNav('goList');
   };
+
+  window.addEventListener('hashchange', () => emitActive());
+  window.addEventListener('popstate', () => queueMicrotask(() => emitActive()));
 
   attachHooks();
   let tries = 0;
   const timer = setInterval(() => {
     attachHooks();
-    if (++tries > 20 || (window.__rwXEHooks && window.__rwNoticeWrapped)) clearInterval(timer);
+    if (++tries > 20 || (window.__rwXEHooks && window.__rwNoticeWrapped && window.__rwWrap_openSession)) clearInterval(timer);
   }, 250);
 
   // 供原生端调用的干净入口
@@ -263,6 +368,7 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
     openSession(num) {
       if (num > 0 && typeof window.openSession === 'function') {
         window.openSession(num);
+        queueMicrotask(() => emitActive(num));
         return true;
       }
       return false;
@@ -270,9 +376,15 @@ final class WebBridge: NSObject, WKScriptMessageHandler {
     openNew() {
       if (typeof window.openNew === 'function') {
         window.openNew();
+        queueMicrotask(() => emitActive(0, '新对话'));
         return true;
       }
       return false;
+    },
+    openInNewWindow(num) {
+      const n = Number(num) || 0;
+      post({ type: 'openWindow', num: n > 0 ? n : 0 });
+      return true;
     },
     focusSearch() {
       const q = document.querySelector('#q');

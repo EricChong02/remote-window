@@ -751,3 +751,105 @@ const openSession = num => {
 """
     out = subprocess.check_output([shutil.which("node"), "-e", program], text=True)
     assert "NOTICE_OPEN_OK" in out
+
+
+def test_chatgpt_header_title_and_composer_model_picker():
+    nav_js = (APP_DIR / "nav.js").read_text(encoding="utf-8")
+    new_js = (APP_DIR / "new.js").read_text(encoding="utf-8")
+    picker_js = (APP_DIR / "picker.js").read_text(encoding="utf-8")
+    theme_css = (APP_DIR / "theme.css").read_text(encoding="utf-8")
+
+    # 顶栏放会话名，模型选择器移进输入框（对话页与新对话页一致）
+    assert 'id="headTitle"' in nav_js and "rowMenu(num)" in nav_js
+    assert '<span class="mpw" id="mpw"></span>' not in nav_js
+    assert '<span class="mpw" id="mpw"></span>' not in new_js
+    assert '<span class="mpw" id="mpw"></span>' in picker_js
+    assert ".head-title{" in theme_css and ".composer .mp{" in theme_css
+
+    program = """
+const assert = require('node:assert/strict');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const ICON = { chev: '<i></i>', plus: '+', back: '<', up: '^', down: 'v' };
+const engKey = e => e === 'gpt' ? 'gpt' : e === 'gemini' ? 'gemini' : '';
+const limits = [], limitsGpt = [], limitsGemini = [];
+const me = { role: 'admin' };
+const codexModels = [['gpt-6.3-astra', 'GPT-6.3 Astra']];
+const codexEfforts = { 'gpt-6.3-astra': ['low', 'medium', 'high', 'xhigh', 'max', 'ultra', 'persistent'] };
+const geminiModels = [['gemini-4-neon', 'Gemini 4 Neon']];
+const geminiDefault = 'gemini-4-neon';
+let sel = 9;
+const sessions = [{ num: 9, name: '多窗口支持', engine: 'gemini', status: 'idle', cwd: '/Users/demo/Projects/anzhuo' }];
+const headTitleText = { textContent: '旧标题' };
+const hst = { className: '', textContent: '' };
+const mainEl = { dataset: {}, getBoundingClientRect: () => ({ left: 300, right: 1200, top: 0, bottom: 800 }) };
+global.$ = s => s === '#main' ? mainEl : s === '#hst' ? hst : s === '#headTitle .ht-text' ? headTitleText : null;
+global.window = { addEventListener() {}, visualViewport: { offsetTop: 0, height: 800, addEventListener() {} } };
+global.document = { addEventListener() {} };
+global.requestAnimationFrame = fn => fn();
+global.getComputedStyle = () => ({ position: 'absolute' });
+global.innerWidth = 1200; global.innerHeight = 800;
+""" + picker_js + """
+// 1. 对话页与新对话页的 composerHTML 均内置 #mpw
+assert.ok(composerHTML('说点什么…').includes('<span class="mpw" id="mpw"></span>'));
+assert.ok(composerHTML('有问题，随时说', {home: true}).includes('<span class="mpw" id="mpw"></span>'));
+
+// 2. headStatus 同步更新顶栏会话名
+headStatus();
+assert.equal(headTitleText.textContent, '多窗口支持');
+
+// 3. 输入框内模型弹层向上展开并贴右对齐
+const menu = {
+  scrollHeight: 300,
+  dataset: {},
+  style: {},
+  closest: sel => sel === '.composer' ? {} : sel === '.main' ? { querySelector: () => ({ getBoundingClientRect: () => ({ bottom: 54 }) }) } : null,
+  parentElement: { getBoundingClientRect: () => ({ left: 980, right: 1080, top: 730, bottom: 766 }) },
+};
+fitModelMenu(menu);
+assert.equal(menu.dataset.dir, 'up');
+assert.equal(menu.style.bottom, 'calc(100% + 14px)');
+assert.equal(menu.style.top, 'auto');
+assert.equal(menu.style.left, '-236px');
+console.log('CHATGPT_LAYOUT_OK');
+"""
+    out = subprocess.check_output([shutil.which("node"), "-e", program], text=True)
+    assert "CHATGPT_LAYOUT_OK" in out
+
+
+def test_chatgpt_sidebar_collapsible_search_and_hidden_timestamps():
+    html = app_html("")
+    list_js = (APP_DIR / "list.js").read_text(encoding="utf-8")
+    boot_js = (APP_DIR / "boot.js").read_text(encoding="utf-8")
+    theme_css = (APP_DIR / "theme.css").read_text(encoding="utf-8")
+
+    # 顶栏保留放大镜按钮，搜索改为独立搜索层（侧栏内不再嵌搜索框，列表始终隐藏时间戳）
+    assert 'id="findBtn"' in html
+    assert 'id="searchOverlay"' in html and 'id="searchRecent"' in html and 'id="searchList"' in html and 'id="searchClose"' in html
+    side_html = html.split("</aside>", 1)[0]
+    assert 'id="q"' not in side_html
+    assert "function openSearch(" in list_js and "function closeSearch(" in list_js and "function isSearchOpen(" in list_js
+    assert "function saveRecentSearch(" in list_js and "shit-badge" in list_js
+    assert "openSearch(true)" in boot_js
+    assert ".side #list .item .tm{display:none!important}" in theme_css
+    assert ".search-overlay{" in theme_css and ".search-panel{" in theme_css
+
+    # 侧栏移除“协作成果”入口，选中态为 ChatGPT 风格无边框中性灰，课程行与对话行等高
+    course_js = Path("src/anzhuo/extensions/course/static/course.js").read_text(encoding="utf-8")
+    assert "协作成果" not in course_js
+    assert ".side .item.sel{\n  background:#ebebeb!important;\n  box-shadow:none!important;" in theme_css
+    assert "html:not(.ipad) .side .ccard{min-height:36px!important}" in theme_css
+
+    # 对标 ChatGPT iOS 2026 侧栏：底部双胶囊 Dock（左新对话 + 右搜索/设置液态玻璃）、顶栏无框纯文字额度、毛玻璃景深绽放转场
+    assert 'class="side-dock"' in side_html and 'class="side-dock-glass"' in side_html
+    assert side_html.index('id="quota"') < side_html.index('id="projBar"')
+    assert side_html.index('id="fab"') < side_html.index('id="findBtn"') < side_html.index('id="moreBtn"')
+    assert ".app .side .brand .quota-row .qbar{display:none!important}" in theme_css
+    assert ".app:not(.in) .main{" in theme_css and "filter:blur(22px)!important;" in theme_css
+    nav_js = (APP_DIR / "nav.js").read_text(encoding="utf-8")
+    assert "setImp(main, 'filter', `blur(${(22 * k).toFixed(1)}px)`)" in nav_js
+
+    # 输入框直达系统原生态附件选择（避免 iOS 弹出两层菜单）与横向缩略图预览条
+    picker_js = (APP_DIR / "picker.js").read_text(encoding="utf-8")
+    assert 'id="attachMenu"' not in picker_js
+    assert '<input type="file" multiple id="file" hidden>' in picker_js
+    assert ".composer .thumbs .thumb-img{" in theme_css

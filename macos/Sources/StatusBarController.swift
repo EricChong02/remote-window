@@ -3,8 +3,9 @@ import AppKit
 protocol StatusBarControllerDelegate: AnyObject {
     func statusBarDidToggleWindow()
     func statusBarDidRequestShowWindow()
+    func statusBarDidRequestNewWindow()
     func statusBarDidRequestNewSession()
-    func statusBarDidRequestOpenSession(_ num: Int)
+    func statusBarDidRequestOpenSession(_ num: Int, inNewWindow: Bool)
     func statusBarDidRequestReload()
     func statusBarDidSelectHotKey(_ preset: HotKeyPreset)
     func statusBarDidToggleNotifications(_ enabled: Bool)
@@ -23,7 +24,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     private var isWindowVisible: Bool = true
 
     override init() {
-        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
         menu.delegate = self
         setupButton()
@@ -32,7 +33,8 @@ final class StatusBarController: NSObject, NSMenuDelegate {
 
     private func setupButton() {
         guard let button = statusItem.button else { return }
-        button.imagePosition = .imageLeading
+        button.imagePosition = .imageOnly
+        button.title = ""
         button.target = self
         button.action = #selector(handleStatusButtonClick(_:))
         button.sendAction(on: [.leftMouseUp, .rightMouseUp])
@@ -67,25 +69,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         let running = snapshot.runningCount
 
         button.image = drawPaneTemplateIcon(hasAttention: attention > 0, hasRunning: running > 0)
-
-        if attention > 0 {
-            button.title = " \(attention)"
-            button.attributedTitle = NSAttributedString(
-                string: " \(attention)",
-                attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
-                ]
-            )
-        } else if running > 0 {
-            button.attributedTitle = NSAttributedString(
-                string: " \(running)",
-                attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
-                ]
-            )
-        } else {
-            button.title = ""
-        }
+        button.title = ""
     }
 
     /// 矢量绘制远窗四格窗标志（macOS 菜单栏 Template 图标，自动适配浅色/深色菜单栏）
@@ -139,6 +123,11 @@ final class StatusBarController: NSObject, NSMenuDelegate {
         toggleItem.target = self
         menu.addItem(toggleItem)
 
+        let newWindowItem = NSMenuItem(title: "新建窗口", action: #selector(onNewWindow), keyEquivalent: "N")
+        newWindowItem.keyEquivalentModifierMask = [.command, .shift]
+        newWindowItem.target = self
+        menu.addItem(newWindowItem)
+
         let newItem = NSMenuItem(title: "新建对话", action: #selector(onNewSession), keyEquivalent: "n")
         newItem.target = self
         menu.addItem(newItem)
@@ -180,6 +169,7 @@ final class StatusBarController: NSObject, NSMenuDelegate {
                 )
                 item.target = self
                 item.representedObject = s.num
+                item.toolTip = "点击直达对话，按住 ⌥ 点击在新窗口打开"
                 menu.addItem(item)
             }
         }
@@ -234,10 +224,13 @@ final class StatusBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func onToggleWindow() { delegate?.statusBarDidToggleWindow() }
+    @objc private func onNewWindow() { delegate?.statusBarDidRequestNewWindow() }
     @objc private func onNewSession() { delegate?.statusBarDidRequestNewSession() }
     @objc private func onOpenSession(_ sender: NSMenuItem) {
         if let num = sender.representedObject as? Int {
-            delegate?.statusBarDidRequestOpenSession(num)
+            let flags = NSApp.currentEvent?.modifierFlags ?? []
+            let inNewWindow = flags.contains(.option) || flags.contains(.command)
+            delegate?.statusBarDidRequestOpenSession(num, inNewWindow: inNewWindow)
         }
     }
     @objc private func onSelectHotKey(_ sender: NSMenuItem) {

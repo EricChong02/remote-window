@@ -6,7 +6,7 @@ const fileTypes = {
   ppt: 'application/vnd.ms-powerpoint', pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   txt: 'text/plain', md: 'text/markdown', log: 'text/plain', csv: 'text/csv', zip: 'application/zip', pdf: 'application/pdf',
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
-  mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav',
+  mp3: 'audio/mpeg', m4a: 'audio/mp4', wav: 'audio/wav', flac: 'audio/flac', aac: 'audio/aac', ogg: 'audio/ogg',
   mp4: 'video/mp4', m4v: 'video/mp4', mov: 'video/quicktime', webm: 'video/webm',
 };
 // iPad 接键盘或横屏时也使用移动端操作，电脑窗口变窄仍保留下载。

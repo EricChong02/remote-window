@@ -61,6 +61,8 @@ def test_naming_is_luna_only_and_preserves_original_on_failure(monkeypatch):
     assert asyncio.run(REAL_TITLE('用户说的话', '正常完整答案')) == ''
     monkeypatch.setattr(helpers, 'luna_text', AsyncMock(return_value='远窗正文修复'))
     assert asyncio.run(REAL_TITLE('用户说的话', '正常完整答案')) == '远窗正文修复'
+    monkeypatch.setattr(helpers, 'luna_text', AsyncMock(side_effect=['省模拟考预测偏差分析', '省模考偏差']))
+    assert asyncio.run(REAL_TITLE('用户说的话', '正常完整答案')) == '省模考偏差'
 
 
 def test_naming_does_not_send_fenced_or_blocked_folder_content(tmp_path, monkeypatch):

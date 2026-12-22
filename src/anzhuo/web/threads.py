@@ -145,7 +145,9 @@ class ThreadsMixin:
                           "before": before})
         lt = getattr(self.bridge.runner, "last", {}).get(num) if self.bridge else None
         session = self.bridge.registry.get(num) if self.bridge and hasattr(self.bridge, "registry") else None
-        if lt and f"{num}-{int(lt.started)}" not in getattr(session, "codex_hidden", []) and not any(p.stem == f"{num}-{int(lt.started)}" for p in self.turns_dir.glob(f"{num}-*.json")):
+        if (lt and lt.request not in ("压缩上下文", RELAY)
+                and f"{num}-{int(lt.started)}" not in getattr(session, "codex_hidden", [])
+                and not any(p.stem == f"{num}-{int(lt.started)}" for p in self._turn_paths(num))):
             # 刚做完、记录还没写好时，先用这一轮显示回复和进度说明。
             dialogue, before, proc = self._codex_dialogue(lt.timeline, lt.original_text or lt.final_text)
             items.extend(dialogue)
@@ -241,11 +243,40 @@ class ThreadsMixin:
     def _search_token(ordinal: int, text: str) -> str:
         return f"{ordinal}-{hashlib.sha256(text.encode()).hexdigest()[:16]}"
 
+    def _search_key_fast(self, s, known: dict[int, str] | None = None) -> str:
+        """按会话文件列表与元数据命中内存缓存，未变动的旧对话跳过逐文件 stat。"""
+        cache = getattr(self, "_search_key_cache", None)
+        if cache is None:
+            cache = self._search_key_cache = {}
+        files = self._turn_paths(s.num)
+        last_ended = None
+        if engines.get(s.engine).history == "records":
+            last = getattr(self.bridge.runner, "last", {}).get(s.num)
+            if last and not any(p.stem == f"{s.num}-{int(last.started)}" for p in files):
+                last_ended = last.ended
+        tr_sig = None
+        if s.claude_id and (path := thread.transcript_path(s.claude_id)):
+            try:
+                st = path.stat()
+                tr_sig = (path.name, st.st_mtime_ns, st.st_size)
+            except OSError:
+                tr_sig = None
+        meta = (
+            s.updated, s.owner, s.engine, s.claude_id, s.cwd, s.rewind_at,
+            tuple(p.name for p in files), last_ended, tr_sig,
+        )
+        hit = cache.get(s.num)
+        if hit and hit[0] == meta and (known is None or known.get(s.num) == hit[1]):
+            return hit[1]
+        key = self._search_key(s)
+        cache[s.num] = (meta, key)
+        return key
+
     def reindex(self, s, known: dict[int, str] | None = None) -> tuple[str | None, bool]:
         """返回可查询的索引版本及本次是否重建。"""
         index = self.search_index
         try:
-            key = self._search_key(s)
+            key = self._search_key_fast(s, known)
             if known is not None and known.get(s.num) == key:
                 return key, False
             with index.lock:
@@ -261,6 +292,8 @@ class ThreadsMixin:
                         items = items[:cut + 1]
                 if self._search_key(s) == key:
                     index.put(s.num, key, items)
+                    if (cache := getattr(self, "_search_key_cache", None)) is not None:
+                        cache.pop(s.num, None)
                     return key, True
         except Exception:  # noqa: BLE001 - 索引出错不影响别的功能
             log.debug("更新搜索索引失败", exc_info=True)
@@ -314,20 +347,27 @@ class ThreadsMixin:
                     keys[s.num] = key
             rows = {s.num: {"num": s.num, "name": s.name, "updated": s.updated, "hidden": s.hidden,
                             "hidden_at": s.hidden_at, "engine": s.engine} for s in sessions}
-            for row in rows.values():
-                if ql in row["name"].lower():
-                    category = "deleted" if row["hidden"] else "title"
-                    if on_page(category):
-                        out[category].append(row)
+            said_by_num: dict[int, dict] = {}
             for num, ordinal, who, text in self.search_index.matches(q, keys):
-                row = rows[num]
-                category = "deleted" if row["hidden"] else "said"
+                i = text.lower().find(ql)
+                lo, hi = max(0, i - 48), i + len(q) + 72
+                snippet = (("…" if lo else "") + text[lo:hi] + ("…" if hi < len(text) else "")).replace("\n", " ")
+                hit = {"who": who, "snippet": snippet, "target": self._search_token(ordinal, text)}
+                agg = said_by_num.get(num)
+                if agg is None:
+                    said_by_num[num] = {**hit, "hit_count": 1, "hits": [hit]}
+                else:
+                    agg["hit_count"] += 1
+                    if len(agg["hits"]) < 8:
+                        agg["hits"].append(hit)
+            for num, row in rows.items():
+                title_hit = ql in row["name"].lower()
+                body = said_by_num.get(num)
+                if not title_hit and not body:
+                    continue
+                category = "deleted" if row["hidden"] else ("title" if title_hit else "said")
                 if on_page(category):
-                    i = text.lower().find(ql)
-                    lo, hi = max(0, i - 48), i + len(q) + 72
-                    snippet = ("…" if lo else "") + text[lo:hi] + ("…" if hi < len(text) else "")
-                    out[category].append({**row, "who": who, "snippet": snippet.replace("\n", " "),
-                                          "target": self._search_token(ordinal, text)})
+                    out[category].append({**row, **body} if body else dict(row))
         return {"q": q, **out, "counts": counts, "more": any(n > start + size for n in counts.values())}
 
     def _relay_chain(self, session):
@@ -516,7 +556,7 @@ class ThreadsMixin:
         recommendation = relay_hint(relaying)
         ctx_warn, auto_compact_tokens = 70, 0
         if eng.key == "gemini":
-            tok_limit = max(0, int(getattr(b.cfg, "gemini_auto_compact_tokens", 300_000) or 0))
+            tok_limit = max(0, int(getattr(b.cfg, "gemini_auto_compact_tokens", 500_000) or 0))
             pct_limit = max(0, int(getattr(b.cfg, "gemini_auto_compact_pct", 65) or 0))
             auto_compact_tokens = tok_limit
             win = (s.context_tokens / (s.context_pct / 100.0)) if (s.context_tokens and s.context_pct and s.context_pct > 0) else 1_048_576.0
@@ -526,7 +566,7 @@ class ThreadsMixin:
             if pct_limit > 0:
                 cands.append(float(pct_limit))
             if cands:
-                ctx_warn = max(1, round(min(cands) * 0.8))
+                ctx_warn = max(1, round(min(cands) * 0.9))
         usage = {"model": display_model(selected) if selected else "默认模型", "effort": EFFORT_CN.get(eff, eff or "默认"),
                  "mkey": eng.key if eng.pick_model != "menu" else next((k for k in engines.MODELS if k in pick.lower()), "sonnet"),
                  "ekey": eff or "", "has_quota": eng.has_quota,

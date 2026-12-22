@@ -78,12 +78,19 @@ function wireComposer(buildBody, onSent, onOpening, newKey = 'new') {
     warning.hidden = !(state.error || state.progress);
     warning.textContent = state.error || state.progress;
     warning.classList.toggle('prog', !!state.progress && !state.error);
-    const sig = state.images.join('|') + '#' + state.files.map(f => f.name).join('|');
+    const sig = state.images.join('|') + '#' + state.files.map(f => `${f.name}:${f.size || 0}`).join('|') + '#' + (state.reading > 0 ? '1' : '0');
     if (sig === thumbSig) return;
     thumbSig = sig;
-    thumbs.hidden = !state.images.length && !state.files.length;
-    thumbs.innerHTML = state.images.map((u, i) => `<span class="thumb"><img src="${u}"><button data-i="${i}">×</button></span>`).join('')
-      + state.files.map((f, i) => `<span class="thumb chipf">${ICON.doc}<span>${esc(f.name)}</span><button data-f="${i}">×</button></span>`).join('');
+    thumbs.hidden = !state.images.length && !state.files.length && !state.reading;
+    const fileSub = f => {
+      const ext = ((f.name || '').match(/\.([a-z0-9]{1,6})$/i)?.[1] || '').toUpperCase();
+      const sz = typeof fmtBytes === 'function' && f.size ? fmtBytes(f.size) : '';
+      return [ext, sz].filter(Boolean).join(' · ');
+    };
+    const isVid = f => /^video\//.test(f.type || '') || /\.(mp4|mov|webm|m4v)$/i.test(f.name || '');
+    thumbs.innerHTML = state.images.map((u, i) => `<span class="thumb thumb-img"><img src="${u}" alt="已选图片"><button type="button" class="thumb-x" data-i="${i}" aria-label="移除图片">${ICON.close}</button></span>`).join('')
+      + state.files.map((f, i) => `<span class="thumb chipf"><span class="chipf-ic">${isVid(f) ? ICON.play : ICON.doc}</span><span class="chipf-tx"><b class="chipf-nm">${esc(f.name)}</b>${fileSub(f) ? `<small class="chipf-meta">${esc(fileSub(f))}</small>` : ''}</span><button type="button" class="thumb-x" data-f="${i}" aria-label="移除文件">${ICON.close}</button></span>`).join('')
+      + (state.reading > 0 ? '<span class="thumb thumb-loading" aria-label="正在读取"><i class="spin"></i></span>' : '');
     thumbs.querySelectorAll('.thumb img').forEach((img, i) => img.onclick = () => viewImage([...state.images], i));
     thumbs.querySelectorAll('button[data-i]').forEach(b => b.onclick = () => { state.images.splice(+b.dataset.i, 1); paint(); });
     thumbs.querySelectorAll('button[data-f]').forEach(b => b.onclick = () => { state.files.splice(+b.dataset.f, 1); paint(); });
@@ -95,7 +102,8 @@ function wireComposer(buildBody, onSent, onOpening, newKey = 'new') {
     state.reading++; refreshComposer(key);
     try {
       for (const f of [...files]) {
-        if (/^image\/(png|jpe?g|gif|webp|heic|heif)$/.test(f.type)) state.images.push(await shrink(f));
+        const isImg = /^image\/(png|jpe?g|gif|webp|heic|heif)$/i.test(f.type || '') || (!f.type && /\.(png|jpe?g|gif|webp|heic|heif)$/i.test(f.name || ''));
+        if (isImg) state.images.push(await shrink(f));
         else state.files.push(f);
       }
     } catch (_) { state.error = '照片读取失败，请重新选择该照片'; }
@@ -106,7 +114,7 @@ function wireComposer(buildBody, onSent, onOpening, newKey = 'new') {
   $('#phoneKeyboard').onpointerdown = e => e.preventDefault();
   $('#phoneKeyboard').onclick = () => ta.blur();
   ta.setAttribute('aria-label', '消息');
-  $('#file').onchange = e => { const files = [...e.target.files]; e.target.value = ''; add(files); };
+  $('#file').onchange = e => { const files = [...e.target.files]; e.target.value = ''; if (files.length) add(files); };
   ta.onpaste = e => { const fs = [...e.clipboardData.items].filter(i => i.kind === 'file').map(i => i.getAsFile()).filter(Boolean); if (fs.length) { e.preventDefault(); add(fs); } };
   const box = ta.closest('.composer'); let depth = 0;
   const hasFiles = e => [...(e.dataTransfer?.types || [])].includes('Files');
