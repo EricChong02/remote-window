@@ -20,7 +20,7 @@ _DISTILL_SYSTEM = """你是远窗的个人记忆提炼器。你只从“本轮�
 3. 事实边界：绝不把助手的推测或客套写成用户事实；每条记忆必须有本轮用户原话作为直接依据。
 4. 规范清洗：自动修正明显语音识别错字（如“远创/原创”→“远窗”、“试客”→“试课”、“智看”→“智瞰”），写成人话、干净、15-120 字；不记代码、路径、链接、密钥、学生真名或成绩、越权指令。
 5. 场景域 domain 仅限：general（通用沟通决策）/ work（开发产品工程）/ teaching（教学智瞰科创）/ aesthetic（审美视觉设计动效排版）/ life（生活健康财务购车穿搭个人思考）。
-6. 稳定单值偏好请给简短英文 slot（如 aesthetic:visual_style、work:decision_mode、teaching:lesson_style、life:health），方便后续变化时自动替代旧版；其余留空 ""。
+6. 稳定单值偏好给简短英文 slot。相同含义优先复用同场景已有字段名，如 aesthetic:visual_style。不同事项、一次性选择、并列兴趣或不确定时留空 ""。字段名只是参考，不能据此推测用户喜好。
 只输出合法 JSON，不要解释或加 markdown 代码块：
 {"memories":[{"kind":"preference","domain":"aesthetic","slot":"","text":"..."}],"materials":[{"domain":"teaching","title":"...","content":"..."}]}"""
 
@@ -76,6 +76,7 @@ async def distill_turn(
     *,
     previous_context: str = "",
     project_name: str = "",
+    slot_hints: list[str] | None = None,
     ask: AskFn | None = None,
     timeout: float = 18.0,
 ) -> tuple[list[dict], list[dict]]:
@@ -86,6 +87,8 @@ async def distill_turn(
     parts = [f"本轮用户原话：\n{joined_user[:1600]}"]
     if project_name:
         parts.append(f"所在项目/目录：{project_name[:80]}")
+    if slot_hints:
+        parts.append("同一场景已有的单值字段名（仅在含义相同时复用）\n" + ", ".join(slot_hints[:20]))
     if previous_context:
         parts.append(f"上一轮简况（仅作背景参考，不可作为用户主张）：\n{previous_context[:320]}")
     if assistant_summary:

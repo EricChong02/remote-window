@@ -20,6 +20,7 @@ from .memory_language import (
     fts_match_query,
     fts_tokens,
     infer_domain,
+    life_topics,
     normalize_domain,
     query_domains,
     safe_answer,
@@ -116,6 +117,14 @@ _KINDS = {
 }
 _SUGGESTION_KINDS = {"profile_update", "material"}
 _LIFE_GUARD_SQL = "i.domain!='life'"
+_TECH_CONTEXT = re.compile(
+    r"代码|数据库|仓库|后端|前端|报错|编译|脚本|日志|接口文档|单元测试|回归测试|词表|精排|召回率"
+    r"|源码|表结构|检索逻辑|记忆系统|记忆库|(?:SQL|FTS5|pytest|python|debug|worktree)\b", re.I)
+
+
+def _task_context(query: str) -> bool:
+    # 只使用明确的任务场景，不把 cwd 推断出来的默认工作域当成用户意图。
+    return bool(_TECH_CONTEXT.search(query) or query_domains(query) & {"work", "teaching", "aesthetic"})
 
 
 def _digest(text: str) -> str:
@@ -126,6 +135,44 @@ def _digest(text: str) -> str:
 def _item_digest(kind: str, text: str, answer: str) -> str:
     # 相同的提问可以引出完全不同的一段共同经历。
     return _digest(text) + (":" + _digest(answer) if kind == "episode" else "")
+
+
+def _statement(text: str) -> str:
+    """只归一叙述人称和句尾。保留否定、范围、数值和 C++ 等有意义的符号。"""
+    text = unicodedata.normalize("NFKC", text).strip().casefold().rstrip("。.!！")
+    return re.sub(r"^(用户|本人|我)(?=喜欢|偏好|希望|习惯|不|最|更|一般|通常|平时|常用|是|叫|的)", "", text)
+
+
+def _claim(text: str) -> str:
+    return re.sub("^偏好", "喜欢", _statement(text))
+
+
+def _has_current_copy(db, owner, scope, stamp, kind, text):
+    if kind == "episode":
+        return False  # 同一个问题可能有不同的回答、背景与时间。
+    claim = _claim(text)
+    variants = {claim, re.sub("^喜欢", "偏好", claim)}
+    keys = {_digest(prefix + v) for prefix in ("我", "用户", "本人", "") for v in variants}
+    marks = ",".join("?" for _ in keys)
+    rows = db.execute(
+        f"""SELECT text FROM items i WHERE owner=? AND project=? AND digest IN ({marks})
+            AND forgotten=0 AND stamp<=? AND {_CURRENT}""",
+        (owner, scope, *keys, stamp),
+    )
+    return any(_claim(r["text"]) == claim for r in rows)
+
+
+def _resolve_slot(db, owner, scope, domain, slot):
+    # 仅归并确定同义的单值字段，复用旧库已经使用的名字。不能按后缀跨场景合并。
+    if domain != "aesthetic" or slot not in {"aesthetic:style", "aesthetic:visual_style"}:
+        return slot
+    old = db.execute(
+        """SELECT slot FROM items WHERE owner=? AND project=? AND domain=?
+           AND slot IN ('aesthetic:style','aesthetic:visual_style')
+           ORDER BY stamp DESC,num DESC,source DESC,id DESC LIMIT 1""",
+        (owner, scope, domain),
+    ).fetchone()
+    return old["slot"] if old else "aesthetic:visual_style"
 
 
 def _source_period(query: str):
@@ -304,6 +351,8 @@ class MemoryStore:
                     continue
                 slot = entry.get("slot", "")
                 domain = infer_domain(text, scope)
+                if _has_current_copy(db, owner, scope, stamp, kind, text):
+                    continue
                 row = db.execute(
                     """INSERT INTO items(owner,project,num,source,stamp,kind,slot,text,answer,digest,domain,distilled)
                        VALUES(?,?,?,?,?,?,?,?,?,?,?,0)""",
@@ -312,6 +361,23 @@ class MemoryStore:
                 self._index(db, owner, row.lastrowid, text, reply if kind == "episode" else "", slot, domain)
                 added += 1
             return added
+
+    def slot_hints(self, owner: str, project: str, query: str) -> list[str]:
+        """只提示本账号本场景内的字段名，不把历史值交给写入模型。"""
+        domains = query_domains(query, project) | {"general"}
+        if _task_context(query):
+            domains.discard("life")
+        marks = ",".join("?" for _ in domains)
+        with self._connection() as db:
+            if not self._enabled(db, owner):
+                return []
+            rows = db.execute(
+                f"""SELECT slot FROM items i WHERE owner=? AND (project='' OR project=?)
+                    AND domain IN ({marks}) AND forgotten=0 AND slot!='' AND {_CURRENT}
+                    ORDER BY stamp DESC, id DESC LIMIT 48""",
+                (owner, project, *domains),
+            )
+            return [r["slot"] for r in rows if re.fullmatch(r"[a-z][a-z0-9:_-]{1,63}", r["slot"])][:20]
 
     def capture_distilled(self, owner: str, project: str, num: int, source: str, stamp: float,
                           entries: list[dict]) -> int:
@@ -325,6 +391,15 @@ class MemoryStore:
             if not self._enabled(db, owner):
                 return 0
             if not db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (owner, num, distill_source)).rowcount:
+                return 0
+            # 只对齐同轮输入，不用前缀模糊匹配其他轮或跨账号查找。
+            originals = db.execute(
+                """SELECT * FROM items WHERE owner=? AND num=? AND distilled=0 AND (project='' OR project=?)
+                   AND (source=? OR substr(source,1,length(?)+1)=?||'/')""",
+                (owner, num, project, source, source, source),
+            ).fetchall()
+            if any(r["edited"] or r["forgotten"] for r in originals):
+                # 摘要生成期间用户已亲自改过这轮。无法把合并摘要安全地拆回各条原话。
                 return 0
             added = 0
             for entry in entries[:4]:
@@ -341,15 +416,14 @@ class MemoryStore:
                     domain = infer_domain(text, project if kind == "project" else "")
                 scope = str(project) if (kind == "project" and project) else ""
                 slot = re.sub(r"[^a-z0-9:_-]+", "", str(entry.get("slot") or "").strip().casefold())[:64]
+                slot = _resolve_slot(db, owner, scope, domain, slot)
                 digest = _item_digest(kind, text, "")
                 if db.execute("SELECT 1 FROM forgotten_text WHERE owner=? AND project=? AND digest=? AND until>=?",
                               (owner, scope, digest, stamp)).fetchone():
                     continue
-                # 已有完全相同的有效记忆时不重复堆叠
-                if db.execute(
-                    "SELECT 1 FROM items WHERE owner=? AND project=? AND digest=? AND forgotten=0",
-                    (owner, scope, digest),
-                ).fetchone():
+                # 规则原话已有同一事实则保留原话。只检查现行值，允许 A → B → A。
+                if any(r["project"] == scope and _claim(r["text"]) == _claim(text)
+                       for r in originals) or _has_current_copy(db, owner, scope, stamp, kind, text):
                     continue
                 if slot:
                     latest = db.execute(
@@ -357,7 +431,7 @@ class MemoryStore:
                             ORDER BY stamp DESC, id DESC LIMIT 1""",
                         (owner, scope, slot),
                     ).fetchone()
-                    if latest and _digest(latest["text"]) == _digest(text):
+                    if latest and _claim(latest["text"]) == _claim(text):
                         continue
                 row = db.execute(
                     """INSERT INTO items(owner,project,num,source,stamp,kind,slot,text,answer,digest,domain,distilled)
@@ -573,7 +647,27 @@ class MemoryStore:
         self_question = bool(_SELF_QUERY.search(query) or _OWN_NAME.search(query))
         general = bool(_GENERAL_HISTORY.search(query.strip()))
         q_domains = query_domains(query, project)
-        allow_life = ("life" in q_domains) or profile or general or past or explicit or self_question
+        # 第一人称、历史时态和工具调用本身都不证明在询问私生活。
+        # 代码评审中的示例即使含生活用词，也不能穿过这一层进入候选池。
+        technical = bool(_TECH_CONTEXT.search(query))
+        topics = life_topics(query)
+        allow_life = not _task_context(query) and ("life" in q_domains or bool(topics) or (
+            (self_question or past or explicit) and not (profile or general)
+        ))
+        if not allow_life:
+            q_domains.discard("life")
+        if technical:
+            self_question = False
+
+        def allowed(row):
+            if row["domain"] != "life":
+                return True
+            if not allow_life:
+                return False
+            # 健康、财务等被拼在同一条原话时，也不能因只谈到其中一个话题而整条带出。
+            tags = life_topics(row["text"] + " " + row["answer"])
+            private = tags & {"@life:finance", "@life:health"}
+            return private <= topics and (not tags or bool(tags & topics))
 
         terms = tokens(_FILLER.sub(" ", query[:1200]))
         terms.update(key for key in tokens(query[:1200]) if key.startswith("@"))
@@ -659,17 +753,17 @@ class MemoryStore:
                                 seen_ranked.add(r["id"])
                     except sqlite3.OperationalError:
                         pass
-                # 场景域提炼偏好直通（例如在讨论审美/教学时，无需词面精确重合也带出该域稳定提炼偏好）
-                if not past and not explicit:
-                    specific = sorted(d for d in q_domains if d != "general" and (d != "life" or allow_life))
+                # 只给创作任务补充稳定偏好。不能用最近的事实填满缺乏匹配的答复。
+                if not past and not explicit and not technical and not self_question:
+                    specific = sorted(q_domains & {"teaching", "aesthetic"})
                     if specific:
                         d_marks = ",".join("?" for _ in specific)
                         dom_rows = db.execute(
                             f"""SELECT {fields} FROM items i
                                 WHERE i.owner=? AND (i.project='' OR i.project=?) AND i.num!=? AND i.forgotten=0
-                                  AND {_CURRENT} AND i.distilled=1 AND i.kind IN ('preference','fact','insight','project')
+                                  AND {_CURRENT} AND i.distilled=1 AND i.kind='preference'
                                   AND i.domain IN ({d_marks})
-                                ORDER BY i.stamp DESC, i.id DESC LIMIT 6""",
+                                ORDER BY i.stamp DESC, i.id DESC LIMIT 2""",
                             [owner, str(project), exclude_num, *specific],
                         )
                         for r in dom_rows:
@@ -721,7 +815,7 @@ class MemoryStore:
                         pool_by_id.setdefault(r["id"], r)
                         if len(pool_by_id) >= 40:
                             break
-                semantic_pool = list(pool_by_id.values())[:40]
+                semantic_pool = [row for row in pool_by_id.values() if allowed(row)][:40]
 
         semantic_picked: set[int] = set()
         if semantic and semantic_pool:
@@ -756,6 +850,8 @@ class MemoryStore:
                             seen_ids.add(row["id"])
                     ranked = reordered
 
+        # 只比较已实际选中的同轮原话与提炼。独立事实、历史深查和用户修订仍保留。
+        shown: dict[tuple, list[set[str]]] = {}
         excerpts = []
         seen = set()
         card_block = ""
@@ -766,6 +862,8 @@ class MemoryStore:
             )
         budget = max(450, _CONTEXT_LIMIT - 180 - (len(card_block) + 2 if card_block else 0))
         for row in ranked:
+            if not allowed(row):
+                continue
             if not past and not explicit and row["kind"] == "episode" and row["id"] not in semantic_picked:
                 # 本人询问日常习惯时可参考当时自己的陈述。助手的判断和用户当时的提问不作本人证词。
                 if not _self_statement(row["text"]) or not terms.intersection(tokens(row["text"])):
@@ -790,6 +888,15 @@ class MemoryStore:
             line = json.dumps(item, ensure_ascii=False)
             if len(line) > budget:
                 continue
+            if not (past or explicit or row["edited"]):
+                distilled = bool(row["distilled"])
+                source = row["source"]
+                stem = source.removeprefix("distill:") if distilled else source.rsplit("/", 1)[0]
+                origin = (row["num"], row["stamp"], row["project"], stem)
+                matched = {k for k in terms & tokens(row["text"]) if not k.startswith("@")}
+                if any(len(old & matched) >= 2 for old in shown.get((*origin, not distilled), ())):
+                    continue
+                shown.setdefault((*origin, distilled), []).append(matched)
             excerpts.append(line)
             budget -= len(line) + 1
             if len(excerpts) >= 5:

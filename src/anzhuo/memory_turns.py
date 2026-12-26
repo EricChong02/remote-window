@@ -100,7 +100,8 @@ class MemoryTurns:
         if not self._allowed_engine(s):
             return ""
         query = " ".join(cleaned)
-        context = self.store.context(s.owner, _project(s), query, s.num, semantic=self._semantic_picker(s))
+        # 首轮提示只读本地索引。深查由 lookup 按需精排，避免每条消息先等一次模型往返。
+        context = self.store.context(s.owner, _project(s), query, s.num)
         if not context and _PAST_QUERY.search(query):
             context = "本次查找没有找到可引用的旧对话。若当前对话也没有线索，直接说明并询问一个细节。"
         return PREFIX + context if context else ""
@@ -171,11 +172,13 @@ class MemoryTurns:
         try:
             project = _project(s)
             project_name = Path(project).name if project else ""
+            hints = await asyncio.to_thread(self.store.slot_hints, s.owner, project, " ".join(sanitized_inputs))
             memories, materials = await memory_distill.distill_turn(
                 sanitized_inputs,
                 assistant_summary,
                 previous_context=prev_summary,
                 project_name=project_name,
+                slot_hints=hints,
                 ask=self.ask_override,
             )
             added = 0

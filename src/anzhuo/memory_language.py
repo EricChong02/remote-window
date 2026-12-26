@@ -199,10 +199,21 @@ _ALIASES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("@tool:gemini", ("gemini", "antigravity", "agy")),
     ("@topic:office", ("word", "ppt", "excel", "office", "docx", "pptx", "xlsx")),
     ("@life:health", ("健康", "眼干", "结膜炎", "鼻炎", "颈椎", "脊柱", "尿酸", "健身", "体脂", "体检", "睡眠", "作息")),
-    ("@life:finance", ("财务", "预算", "工资", "存款", "分期", "补贴", "理财", "收入", "花销")),
+    ("@life:finance", ("财务", "预算", "工资", "存款", "分期", "补贴", "理财", "收入", "花销",
+                       "租金", "房租", "记账", "账单", "开销", "月供", "还款", "发薪", "攒钱", "公积金")),
     ("@life:car", ("买车", "购车", "新能源", "小鹏", "纯电", "插混", "增程", "充电")),
     ("@life:style", ("穿搭", "衣服", "裤子", "外套", "香氛", "香水", "发型")),
 )
+
+
+def life_topics(text: str) -> set[str]:
+    """区分生活子话题。直接看文本，旧库不需要重建索引。"""
+    norm = unicodedata.normalize("NFKC", text).casefold()
+    topics = {key for key, words in _ALIASES if key.startswith("@life:") and any(w in norm for w in words)}
+    if re.search("选车|买什么车|买哪款车", norm):
+        topics.add("@life:car")
+    return topics
+
 
 DOMAINS = ("general", "work", "teaching", "aesthetic", "life")
 DOMAIN_LABELS = {
@@ -218,6 +229,7 @@ _DOMAIN_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
         r"\b(?:ui|ux|css|design|visual|aesthetic|typography|layout|animation|motion|poster|cover|slidev)\b",
     )),
     ("teaching", _pattern(
+        r"年级|备一节课|授一节课|教研|市赛|省赛",
         r"教学|备课|教案|讲稿|讲课|授课|公开课|讲座|课堂|课件|信息科技|高二|初一|科创|学生项目|物联网|学习地图|教学指南|试课|试教|试客|智瞰|智看|科技中学|课程设计",
         r"\b(?:cyberscope|lesson|curriculum|classroom|teaching|course|iot)\b",
     )),
@@ -274,6 +286,8 @@ def query_domains(query: str, project: str = "") -> set[str]:
     for domain, pattern in _DOMAIN_RULES:
         if pattern.search(norm):
             found.add(domain)
+    if "teaching" in found and re.search(r"讲座|教研|获奖|培训|任职", norm):
+        found.add("work")
     if project and not found:
         found.add("work")
     return found
