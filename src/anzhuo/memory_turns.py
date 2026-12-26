@@ -82,7 +82,7 @@ class MemoryTurns:
             return None
         ask = self.ask_override
 
-        def pick(query: str, cands: list[dict]) -> list[int]:
+        def pick(query: str, cands: list[dict]) -> list[int] | None:
             return asyncio.run(memory_distill.semantic_rerank(query, cands, ask=ask, timeout=6.0))
 
         return pick

@@ -137,8 +137,8 @@ async def semantic_rerank(
     *,
     ask: AskFn | None = None,
     timeout: float = 6.0,
-) -> list[int]:
-    """对全库混合召回的候选记忆进行场景隔离语义精排，返回 0-4 个记忆 ID。"""
+) -> list[int] | None:
+    """返回 0-4 个记忆 ID。空列表代表无匹配，调用失败则用 None 让调用方保留本地排序。"""
     if not query.strip() or not candidates:
         return []
     lines = []
@@ -160,10 +160,10 @@ async def semantic_rerank(
     try:
         raw = await caller(_RERANK_SYSTEM, prompt, "memory_semantic", timeout)
     except Exception:  # noqa: BLE001
-        return []
+        return None
     arr = _extract_json(raw)
     if not isinstance(arr, list):
-        return []
+        return None
     picked = []
     for x in arr:
         if isinstance(x, int) and x in valid_ids and x not in picked:

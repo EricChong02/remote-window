@@ -12,6 +12,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .intent import _looks_like_project
+from .memory_vectors import VectorIndex, version_key
 from .memory_language import (
     DOMAIN_LABELS,
     DOMAINS,
@@ -117,6 +118,10 @@ _KINDS = {
 }
 _SUGGESTION_KINDS = {"profile_update", "material"}
 _LIFE_GUARD_SQL = "i.domain!='life'"
+_PERSONAL_QUESTION = re.compile(
+    r"(?<![帮给替为让])我(?!们).{0,64}(?:哪|谁|怎么|什么|如何|多少|几|多[久大细长]|吗|没[？?。]?$|[?？])|(?:哪些|哪种|什么|怎么).{0,24}我"
+    r"|那(?:回|次|个|段|支|首|篇|份|本|场|张|门|节).{1,60}(?:哪|什么|怎么|吗|[?？])"
+    r"|你还记得|记不记得|你记得|你知道我|\b(?:my|do i|am i|did i|have i)\b", re.I)
 _TECH_CONTEXT = re.compile(
     r"代码|数据库|仓库|后端|前端|报错|编译|脚本|日志|接口文档|单元测试|回归测试|词表|精排|召回率"
     r"|源码|表结构|检索逻辑|记忆系统|记忆库|(?:SQL|FTS5|pytest|python|debug|worktree)\b", re.I)
@@ -204,7 +209,43 @@ def _historical(query: str) -> bool:
     return bool(_PAST.search(query) and (not _CURRENTLY.search(query) or _COMPARE.search(query)))
 
 
+def _specific_match(row, terms):
+    """低相似度时保留具体词、连续短语和多处命中，避免只凭一个普通二字词带出旧事。"""
+    if "hits" in row.keys() and row["hits"] >= 3:
+        return True
+    text = row["text"] + " " + row["answer"]
+    shared = terms & tokens(text)
+    if any((len(t) > 2 and not t.startswith("@")) or t.startswith(("@app:", "@tool:", "@life:"))
+           for t in shared):
+        return True
+    return any(text[i:i+2] in shared and text[i+1:i+3] in shared for i in range(len(text) - 2))
+
+
+def _local_ranking(ranked, vector_hits, *, explicit, chronological, check_terms):
+    """只补充少量高相似度的结果。直接命中、指定时间顺序优先。"""
+    if not vector_hits:
+        return ranked
+    if check_terms and vector_hits[0][1] < 0.50:
+        return [r for r in ranked if _specific_match(r, check_terms)]
+    limit = 3 if explicit else 2
+    cutoff = max(0.52 if explicit else 0.53, vector_hits[0][1] - 0.055)
+    best = [row for row, score in vector_hits if score >= cutoff][:limit]
+    if not best:
+        return ranked
+    pinned = len(ranked) if chronological else sum("hits" in r.keys() and r["hits"] >= 2 for r in ranked[:2])
+    return _unique_rows(ranked[:pinned] + best + ranked[pinned:])
+
+
+def _unique_rows(rows):
+    result = {}
+    for row in rows:
+        result.setdefault(row["id"], row)
+    return list(result.values())
+
+
 class MemoryStore:
+    vectors: VectorIndex | None = None
+
     def __init__(self, path: Path, default_admin: bool = True):
         self.default_admin = default_admin
         self.path = Path(path)
@@ -252,6 +293,28 @@ class MemoryStore:
                 if write:
                     db.execute("BEGIN IMMEDIATE")
                 yield db
+            if write and db.total_changes and self.vectors is not None:
+                self.vectors.changed()
+
+    def start_vectors(self):
+        if self.vectors is None:
+            self.vectors = VectorIndex.open(self.path.parent, self._vector_documents)
+
+    async def stop_vectors(self):
+        service, self.vectors = self.vectors, None
+        if service is not None:
+            await service.close()
+
+    def _vector_documents(self):
+        # 只取已开启账号的记忆正文，不索引助手回答、偏好卡、建议或会话文件。
+        with self._connection() as db:
+            rows = db.execute(
+                """SELECT i.id,i.owner,i.project,i.text FROM items i
+                   LEFT JOIN settings s ON i.owner=s.owner
+                   WHERE i.forgotten=0 AND (s.enabled=1 OR (s.owner IS NULL AND i.owner='admin' AND ?))""",
+                (int(self.default_admin),),
+            )
+            return {version_key(row): row["text"] for row in rows}
 
     def _enabled(self, db, owner):
         row = db.execute("SELECT enabled FROM settings WHERE owner=?", (owner,)).fetchone()
@@ -641,6 +704,19 @@ class MemoryStore:
 
     # ---------- 全库场景隔离混合 + 语义召回 ----------
 
+    @staticmethod
+    def _unchanged(db, owner, rows):
+        """等待向量或模型期间可能有人改动记忆。只保留仍能按原来源引用的同一版。"""
+        if not rows:
+            return []
+        fields = ("text", "answer", "domain", "slot", "project", "num", "source", "edited", "active")
+        marks = ",".join("?" for _ in rows)
+        latest = {r["id"]: r for r in db.execute(
+            f"SELECT i.*, {_CURRENT} AS active FROM items i WHERE owner=? AND forgotten=0 AND id IN ({marks})",
+            [owner, *(r["id"] for r in rows)],
+        )}
+        return [r for r in rows if r["id"] in latest and all(r[f] == latest[r["id"]][f] for f in fields)]
+
     def context(self, owner: str, project: str, query: str, exclude_num: int, *, explicit: bool = False, semantic=None) -> str:
         past = _historical(query)
         profile = bool(_PROFILE.search(query))
@@ -650,8 +726,17 @@ class MemoryStore:
         # 第一人称、历史时态和工具调用本身都不证明在询问私生活。
         # 代码评审中的示例即使含生活用词，也不能穿过这一层进入候选池。
         technical = bool(_TECH_CONTEXT.search(query))
+        task = _task_context(query)
+        personal_question = bool(_PERSONAL_QUESTION.search(query))
+        vectors = self.vectors
+        recall_intent = past or personal_question or _RECOMMEND.search(query) or (self_question and not task)
+        use_vectors = (vectors is not None and vectors.ready.is_set() and not (general or profile)
+                       and 4 <= len(query.strip()) <= 400
+                       and (explicit or (not technical and recall_intent)))
+        if use_vectors and personal_question and "我" in query and not task:
+            self_question = True
         topics = life_topics(query)
-        allow_life = not _task_context(query) and ("life" in q_domains or bool(topics) or (
+        allow_life = not task and ("life" in q_domains or bool(topics) or (
             (self_question or past or explicit) and not (profile or general)
         ))
         if not allow_life:
@@ -710,6 +795,7 @@ class MemoryStore:
 
         profile_card = ""
         semantic_pool = []
+        vector_hits = []
         strong_lexical: set[int] = set()
         with self._connection() as db:
             if not self._enabled(db, owner):
@@ -771,6 +857,24 @@ class MemoryStore:
                                 ranked.append(r)
                                 seen_ranked.add(r["id"])
 
+            # 向量只能给本轮有权引用的材料打分。自动通道不凭向量相似度引用原始问答。
+            if use_vectors:
+                vector_where = where if explicit else where + " AND (i.kind!='episode' OR i.distilled=1)"
+                candidates_by_id = {
+                    row["id"]: row for row in db.execute(
+                        f"SELECT {fields} FROM items i WHERE {vector_where}", params)
+                    if allowed(row)
+                }
+                scores = vectors.search(query, list(candidates_by_id.values()), explicit=explicit)
+                vector_hits = sorted(
+                    [(candidates_by_id[rid], score) for rid, score in scores if rid in candidates_by_id],
+                    key=lambda pair: -pair[1],
+                )
+                if not self._enabled(db, owner):
+                    return ""
+                live = {r["id"] for r in self._unchanged(db, owner, [r for r, _ in vector_hits])}
+                vector_hits = [(r, score) for r, score in vector_hits if r["id"] in live]
+
             # 全库语义精排候选池：整合词面/FTS5 命中 + 当前域有效记忆 + 全库高价值提炼/近期记录（严格遵守 life 防火墙）
             if semantic and len(query.strip()) >= 4:
                 pool_filters = list(base_filters)
@@ -815,8 +919,22 @@ class MemoryStore:
                         pool_by_id.setdefault(r["id"], r)
                         if len(pool_by_id) >= 40:
                             break
-                semantic_pool = [row for row in pool_by_id.values() if allowed(row)][:40]
+                base = [row for row in pool_by_id.values() if allowed(row)]
+                # 词面通道保有前 18 个位置。去重后用后续候选补足，仍受原 40 条上限限制。
+                dense = [row for row, score in vector_hits if score >= 0.40]
+                semantic_pool = _unique_rows(base[:18] + dense + base[18:])[:40]
+                if use_vectors:
+                    semantic_pool = self._unchanged(db, owner, semantic_pool)
 
+        lexical = ranked
+        chronological = bool(_FIRST.search(query))
+        check_weak = (vector_hits and not explicit and (personal_question or past)
+                      and sum(not term.startswith("@") for term in terms) >= 3
+                      and not (chronological or _DATE.search(query) or _OWN_NAME.search(query) or task
+                               or re.search(r'["“「《]', query)
+                               or _WRITING.search(query) or _RECOMMEND.search(query)))
+        ranked = _local_ranking(ranked, vector_hits, explicit=explicit, chronological=chronological,
+                                check_terms=terms if check_weak else None)
         semantic_picked: set[int] = set()
         if semantic and semantic_pool:
             cands = [
@@ -831,7 +949,7 @@ class MemoryStore:
             ]
             if cands:
                 try:
-                    picked_ids = semantic(query[:400], cands) or []
+                    picked_ids = semantic(query[:400], cands)
                 except Exception:  # noqa: BLE001 - 语义召回失败时静默回退混合词面召回
                     picked_ids = None
                 if picked_ids is not None:
@@ -844,11 +962,18 @@ class MemoryStore:
                             seen_ids.add(pid)
                             semantic_picked.add(pid)
                     # 强词面/项目/画像查询作为补充保留在语义精选之后
-                    for row in ranked:
+                    for row in lexical:
                         if row["id"] not in seen_ids and (row["id"] in strong_lexical or general or profile or explicit):
                             reordered.append(row)
                             seen_ids.add(row["id"])
                     ranked = reordered
+
+        if use_vectors or semantic_pool:
+            with self._connection() as db:
+                if not self._enabled(db, owner):
+                    return ""
+                profile_card = self._profile(db, owner)
+                ranked = self._unchanged(db, owner, ranked)
 
         # 只比较已实际选中的同轮原话与提炼。独立事实、历史深查和用户修订仍保留。
         shown: dict[tuple, list[set[str]]] = {}

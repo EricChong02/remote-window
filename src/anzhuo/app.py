@@ -562,8 +562,10 @@ class Bridge:
         if self.cfg.claude_teacher_ko:
             local_mt.activate(self.data_dir)
         try:
+            self.memory.start_vectors()
             await self._serve()
         finally:
+            await self.memory.stop_vectors()
             if local_mt.server:
                 await local_mt.server.close()
                 local_mt.server = None
